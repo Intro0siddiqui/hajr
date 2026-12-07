@@ -4,6 +4,7 @@ const sandbox = @import("../core/sandbox.zig");
 const process = @import("../core/process.zig");
 const lockdown = @import("lockdown.zig");
 const trace = @import("../trace/trace.zig");
+const ool = @import("../ipc/ool.zig");
 const builtin = @import("builtin");
 
 comptime {
@@ -1069,4 +1070,259 @@ export fn hajr_ipc_verify_checksum(
 ) callconv(.c) bool {
     const actual = hajr_ipc_message_checksum(header, header_len, payload, payload_len);
     return actual == expected_checksum;
+}
+
+// ============================================================================
+// Out-Of-Line (OOL) memfd Spillover FFI (Additive, Backwards-Compatible)
+// ============================================================================
+
+/// C-ABI message descriptor populated by `hajr_ipc_recv_with_ool`.
+/// Must be released with `hajr_ipc_ool_release`.
+pub const C_OolMessage = extern struct {
+    data: ?[*]const u8,
+    length: usize,
+    is_ool: bool,
+    memfd: i32,
+    /// Internal backing size used for munmap (OOL) or free (inline).
+    _backing_len: usize,
+};
+
+/// Return the default inline/OOL spillover threshold for `c_ring` (`size / 2`),
+/// or `0` if `c_ring` is null.
+export fn hajr_ipc_ool_threshold(c_ring: ?*C_HardenedRingBuffer) callconv(.c) usize {
+    const ring = c_ring orelse return 0;
+    return ool.defaultThreshold(ring.size);
+}
+
+/// Send a framed payload over `c_ring` with automatic `memfd` OOL spillover.
+///
+/// Payloads `<= ring.size / 2` are written inline with zero extra syscalls
+/// (`fd_sock` is unused and may be `-1`). Payloads `> ring.size / 2` spill into
+/// a sealed anonymous `memfd` transferred via `SCM_RIGHTS` over `fd_sock`.
+///
+/// Returns:
+///   1 = sent inline
+///   2 = sent via OOL memfd spillover
+///   0 = ring full (retry later)
+///  -1 = invalid argument (null ring, null data with length > 0, or missing fd_sock)
+///  -2 = ring poisoned
+///  -3 = payload exceeds maximum allowed size
+///  -4 = OS / memfd / SCM_RIGHTS error or unsupported platform
+export fn hajr_ipc_send_with_ool(
+    c_ring: ?*C_HardenedRingBuffer,
+    fd_sock: i32,
+    data: ?[*]const u8,
+    length: usize,
+) callconv(.c) i32 {
+    const ring = c_ring orelse return -1;
+    const slice: []const u8 = if (length == 0)
+        &.{}
+    else if (data) |ptr|
+        ptr[0..length]
+    else
+        return -1;
+
+    const view = ool.RingView{
+        .metadata = ring.metadata_ptr,
+        .data = ring.data_ptr,
+        .size = ring.size,
+    };
+
+    const res = ool.send(view, fd_sock, slice, .{}) catch |err| {
+        return switch (err) {
+            error.RingFull => 0,
+            error.RingPoisoned => -2,
+            error.InvalidRingSize, error.FdChannelRequired => -1,
+            error.PayloadTooLarge => -3,
+            else => -4,
+        };
+    };
+
+    trace.recordFfi(.ring_send, length, ring.metadata_ptr.sequence.load(.acquire), ring.key_val, ring.tier_val);
+    return if (res.mode == .ool_memfd) 2 else 1;
+}
+
+/// Receive a framed payload from `c_ring` (inline or OOL `memfd`).
+///
+/// On return code `1` (inline) or `2` (OOL), `out_msg` is populated and the
+/// caller MUST invoke `hajr_ipc_ool_release(out_msg)` when finished.
+///
+/// Returns:
+///   1 = received inline message
+///   2 = received OOL memfd message (read-only mmap)
+///   0 = ring empty / incomplete frame
+///  -1 = invalid argument (null ring or null out_msg)
+///  -2 = ring poisoned
+///  -3 = corrupt frame / invalid magic / invalid flags / size mismatch or overflow
+///  -4 = OS / SCM_RIGHTS / mmap / OOM error or unsupported platform
+export fn hajr_ipc_recv_with_ool(
+    c_ring: ?*C_HardenedRingBuffer,
+    fd_sock: i32,
+    out_msg: ?*C_OolMessage,
+) callconv(.c) i32 {
+    const ring = c_ring orelse return -1;
+    const msg_out = out_msg orelse return -1;
+    msg_out.* = .{
+        .data = null,
+        .length = 0,
+        .is_ool = false,
+        .memfd = -1,
+        ._backing_len = 0,
+    };
+
+    const view = ool.RingView{
+        .metadata = ring.metadata_ptr,
+        .data = ring.data_ptr,
+        .size = ring.size,
+    };
+
+    const maybe_msg = ool.recv(view, fd_sock, std.heap.c_allocator, .{}) catch |err| {
+        return switch (err) {
+            error.RingPoisoned => -2,
+            error.InvalidRingSize, error.FdChannelRequired => -1,
+            error.InvalidFrameMagic,
+            error.InvalidFrameFlags,
+            error.InvalidPayloadLength,
+            error.PayloadTooLarge,
+            error.SizeMismatch,
+            => -3,
+            else => -4,
+        };
+    };
+
+    const msg = maybe_msg orelse return 0;
+
+    if (msg.is_ool) {
+        const region = msg.mapped_region orelse return -4;
+        msg_out.* = .{
+            .data = region.ptr,
+            .length = msg.data.len,
+            .is_ool = true,
+            .memfd = msg.memfd,
+            ._backing_len = region.len,
+        };
+        trace.recordFfi(.ring_recv, msg.data.len, ring.metadata_ptr.sequence.load(.acquire), ring.key_val, ring.tier_val);
+        return 2;
+    } else {
+        if (msg.inline_alloc) |buf| {
+            msg_out.* = .{
+                .data = buf.ptr,
+                .length = buf.len,
+                .is_ool = false,
+                .memfd = -1,
+                ._backing_len = buf.len,
+            };
+        } else {
+            msg_out.* = .{
+                .data = null,
+                .length = 0,
+                .is_ool = false,
+                .memfd = -1,
+                ._backing_len = 0,
+            };
+        }
+        trace.recordFfi(.ring_recv, msg.data.len, ring.metadata_ptr.sequence.load(.acquire), ring.key_val, ring.tier_val);
+        return 1;
+    }
+}
+
+/// Release resources owned by a `C_OolMessage` returned from `hajr_ipc_recv_with_ool`.
+/// Safe to call with null or multiple times (idempotent).
+export fn hajr_ipc_ool_release(msg: ?*C_OolMessage) callconv(.c) void {
+    const m = msg orelse return;
+    if (m.is_ool) {
+        if (m.data) |ptr| {
+            if (m._backing_len > 0) {
+                if (comptime builtin.os.tag != .windows) {
+                    const mutable_ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(@constCast(ptr));
+                    std.posix.munmap(mutable_ptr[0..m._backing_len]);
+                }
+            }
+        }
+        if (m.memfd >= 0) {
+            if (comptime builtin.os.tag != .windows) {
+                _ = std.posix.system.close(m.memfd);
+            }
+        }
+    } else {
+        if (m.data) |ptr| {
+            if (m._backing_len > 0) {
+                const mutable_ptr: [*]u8 = @constCast(ptr);
+                std.heap.c_allocator.free(mutable_ptr[0..m._backing_len]);
+            }
+        }
+    }
+    m.* = .{
+        .data = null,
+        .length = 0,
+        .is_ool = false,
+        .memfd = -1,
+        ._backing_len = 0,
+    };
+}
+
+test "C-ABI hajr_ipc_send_with_ool and hajr_ipc_recv_with_ool round-trip" {
+    const ring_size: usize = 4096;
+    const total_size = sandbox.RingConfig.METADATA_SIZE + ring_size;
+    const raw_mem = try std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(64), total_size);
+    defer std.heap.c_allocator.free(raw_mem);
+    @memset(raw_mem, 0);
+
+    const c_ring = hajr_ring_init(raw_mem.ptr, raw_mem.len, ring_size, 0, 0) orelse return error.RingInitFailed;
+    defer hajr_ring_free(c_ring);
+
+    try std.testing.expectEqual(@as(usize, 2048), hajr_ipc_ool_threshold(c_ring));
+    try std.testing.expectEqual(@as(usize, 0), hajr_ipc_ool_threshold(null));
+
+    // 1. Inline C-ABI round-trip.
+    const small = "c-abi inline test";
+    try std.testing.expectEqual(@as(i32, 1), hajr_ipc_send_with_ool(c_ring, -1, small.ptr, small.len));
+
+    var out_msg: C_OolMessage = undefined;
+    try std.testing.expectEqual(@as(i32, 1), hajr_ipc_recv_with_ool(c_ring, -1, &out_msg));
+    defer hajr_ipc_ool_release(&out_msg);
+    try std.testing.expect(!out_msg.is_ool);
+    try std.testing.expectEqual(small.len, out_msg.length);
+    try std.testing.expectEqualSlices(u8, small, out_msg.data.?[0..out_msg.length]);
+    hajr_ipc_ool_release(&out_msg);
+
+    // 2. 0-byte payload with null data pointer succeeds inline.
+    try std.testing.expectEqual(@as(i32, 1), hajr_ipc_send_with_ool(c_ring, -1, null, 0));
+    try std.testing.expectEqual(@as(i32, 1), hajr_ipc_recv_with_ool(c_ring, -1, &out_msg));
+    try std.testing.expectEqual(@as(usize, 0), out_msg.length);
+    hajr_ipc_ool_release(&out_msg);
+
+    // 3. Invalid args and empty ring.
+    try std.testing.expectEqual(@as(i32, -1), hajr_ipc_send_with_ool(c_ring, -1, null, 10));
+    try std.testing.expectEqual(@as(i32, 0), hajr_ipc_recv_with_ool(c_ring, -1, &out_msg));
+
+    // 4. Oversized 1.5 MiB OOL C-ABI round-trip on Linux.
+    if (comptime builtin.os.tag == .linux) {
+        var sv: [2]i32 = .{ -1, -1 };
+        const rc = std.os.linux.socketpair(
+            std.os.linux.AF.UNIX,
+            std.os.linux.SOCK.DGRAM | std.os.linux.SOCK.CLOEXEC,
+            0,
+            &sv,
+        );
+        try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+        defer _ = std.posix.system.close(sv[0]);
+        defer _ = std.posix.system.close(sv[1]);
+
+        const big_len: usize = 1536 * 1024;
+        const big = try std.testing.allocator.alloc(u8, big_len);
+        defer std.testing.allocator.free(big);
+        for (big, 0..) |*b, i| {
+            b.* = @truncate((i *% 73) ^ 0xA5);
+        }
+
+        try std.testing.expectEqual(@as(i32, 2), hajr_ipc_send_with_ool(c_ring, sv[0], big.ptr, big.len));
+        try std.testing.expectEqual(@as(i32, 2), hajr_ipc_recv_with_ool(c_ring, sv[1], &out_msg));
+        defer hajr_ipc_ool_release(&out_msg);
+
+        try std.testing.expect(out_msg.is_ool);
+        try std.testing.expect(out_msg.memfd >= 0);
+        try std.testing.expectEqual(big_len, out_msg.length);
+        try std.testing.expectEqualSlices(u8, big, out_msg.data.?[0..out_msg.length]);
+    }
 }
