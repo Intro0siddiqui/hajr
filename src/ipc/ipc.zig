@@ -22,6 +22,7 @@ const sandbox = @import("../core/sandbox.zig");
 // - Atomic operations ensure consistency without locking
 
 pub const SandboxTier = sandbox.SandboxTier;
+pub const ool = @import("ool.zig");
 
 /// Message types for IPC
 pub const IpcMessageType = enum(u32) {

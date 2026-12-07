@@ -169,6 +169,29 @@ void hajr_ipc_set_other_pidfd(int pidfd);
 // Send a file descriptor over IPC.
 int hajr_ipc_send_fd(HajrRing* ring, int fd);
 
+// Out-Of-Line (OOL) memfd Spillover (additive, backwards-compatible)
+typedef struct {
+    const unsigned char* data;
+    unsigned long        length;
+    bool                 is_ool;
+    int                  memfd;
+    unsigned long        _backing_len;
+} HajrOolMessage;
+
+// Default spillover threshold for a ring (ring_capacity / 2).
+unsigned long hajr_ipc_ool_threshold(HajrRing* ring);
+
+// Send framed payload; spills payloads > threshold to sealed memfd via SCM_RIGHTS.
+// Returns: 1 = inline, 2 = OOL memfd, 0 = full, -1 = invalid arg, -2 = poisoned, -3 = too large, -4 = OS error
+int hajr_ipc_send_with_ool(HajrRing* ring, int fd_sock, const unsigned char* data, unsigned long length);
+
+// Receive framed payload (inline or read-only mmap'd OOL memfd).
+// Returns: 1 = inline, 2 = OOL memfd, 0 = empty, -1 = invalid arg, -2 = poisoned, -3 = corrupt/size error, -4 = OS error
+int hajr_ipc_recv_with_ool(HajrRing* ring, int fd_sock, HajrOolMessage* out_msg);
+
+// Release inline buffer or unmap + close OOL memfd. Idempotent and null-safe.
+void hajr_ipc_ool_release(HajrOolMessage* msg);
+
 // Receive a file descriptor from IPC (via pidfd_getfd).
 // Android: always returns -1 (SELinux blocks pidfd_getfd); use FDs passed via
 // Binder/SCM_RIGHTS with hajr_ring_map_with_signal() instead.
