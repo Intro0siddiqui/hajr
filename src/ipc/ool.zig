@@ -256,7 +256,40 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
         return @intCast(rc);
     }
 
+    const FD_POLL_TIMEOUT_MS: i32 = 500;
+    const FD_POLL_MAX_RETRIES: u32 = 10;
+
+    const PollResult = enum {
+        ready,
+        timeout,
+        failed,
+    };
+
+    fn pollSocket(sock: i32, events: i16, timeout_ms: i32) PollResult {
+        var pfd = [_]linux.pollfd{.{
+            .fd = sock,
+            .events = events,
+            .revents = 0,
+        }};
+        while (true) {
+            const prc = linux.poll(&pfd, 1, timeout_ms);
+            const perr = linux.errno(prc);
+            if (perr == .INTR) continue;
+            if (perr != .SUCCESS) return .failed;
+            if (prc == 0) return .timeout;
+            if ((pfd[0].revents & (linux.POLL.ERR | linux.POLL.NVAL)) != 0) return .failed;
+            if ((events & linux.POLL.OUT) != 0 and (pfd[0].revents & linux.POLL.HUP) != 0) return .failed;
+            if ((pfd[0].revents & events) != 0) return .ready;
+            if ((events & linux.POLL.IN) != 0 and (pfd[0].revents & linux.POLL.HUP) != 0) return .ready;
+            return .failed;
+        }
+    }
+
     pub fn sendFd(sock: i32, fd: i32) OolError!void {
+        return sendFdWithPoll(sock, fd, FD_POLL_TIMEOUT_MS, FD_POLL_MAX_RETRIES);
+    }
+
+    fn sendFdWithPoll(sock: i32, fd: i32, timeout_ms: i32, max_retries: u32) OolError!void {
         if (sock < 0) return error.FdChannelRequired;
 
         var sentinel: [1]u8 = .{'O'};
@@ -285,16 +318,29 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
             .flags = 0,
         };
 
+        var poll_retries: u32 = 0;
         while (true) {
             const rc = linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL);
             const err = linux.errno(rc);
             if (err == .INTR) continue;
+            if (err == .AGAIN) {
+                if (poll_retries >= max_retries) return error.FdSendFailed;
+                poll_retries += 1;
+                if (pollSocket(sock, linux.POLL.OUT, timeout_ms) == .failed) {
+                    return error.FdSendFailed;
+                }
+                continue;
+            }
             if (err != .SUCCESS) return error.FdSendFailed;
             return;
         }
     }
 
     pub fn recvFd(sock: i32) OolError!i32 {
+        return recvFdWithPoll(sock, FD_POLL_TIMEOUT_MS, FD_POLL_MAX_RETRIES);
+    }
+
+    fn recvFdWithPoll(sock: i32, timeout_ms: i32, max_retries: u32) OolError!i32 {
         if (sock < 0) return error.FdChannelRequired;
 
         var sentinel: [1]u8 = .{0};
@@ -314,12 +360,41 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
             .flags = 0,
         };
 
+        var poll_retries: u32 = 0;
         while (true) {
+            msg.controllen = CMSG_SPACE_FD;
+            msg.flags = 0;
             const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
             const err = linux.errno(rc);
             if (err == .INTR) continue;
+            if (err == .AGAIN) {
+                if (poll_retries >= max_retries) return error.FdRecvFailed;
+                poll_retries += 1;
+                if (pollSocket(sock, linux.POLL.IN, timeout_ms) == .failed) {
+                    return error.FdRecvFailed;
+                }
+                continue;
+            }
             if (err != .SUCCESS or rc == 0) return error.FdRecvFailed;
             break;
+        }
+
+        if ((msg.flags & linux.MSG.CTRUNC) != 0) {
+            if (msg.controllen >= CMSG_LEN_FD) {
+                const trunc_cmsg: *const linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
+                if (trunc_cmsg.level == linux.SOL.SOCKET and
+                    trunc_cmsg.type == linux.SCM.RIGHTS and
+                    trunc_cmsg.len >= CMSG_LEN_FD)
+                {
+                    var leaked_fd: i32 = -1;
+                    @memcpy(
+                        std.mem.asBytes(&leaked_fd),
+                        ctrl_buf[CMSG_HDR_ALIGNED .. CMSG_HDR_ALIGNED + @sizeOf(i32)],
+                    );
+                    if (leaked_fd >= 0) _ = std.posix.system.close(leaked_fd);
+                }
+            }
+            return error.FdRecvFailed;
         }
 
         if (msg.controllen < CMSG_LEN_FD) {
@@ -637,6 +712,18 @@ const test_helpers = if (builtin.os.tag == .linux) struct {
         const rc = linux.socketpair(
             linux.AF.UNIX,
             linux.SOCK.DGRAM | linux.SOCK.CLOEXEC,
+            0,
+            &sv,
+        );
+        if (linux.errno(rc) != .SUCCESS) return error.SocketpairFailed;
+        return sv;
+    }
+
+    fn createNonBlockingUnixDgramPair() ![2]i32 {
+        var sv: [2]i32 = .{ -1, -1 };
+        const rc = linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK,
             0,
             &sv,
         );
@@ -973,6 +1060,63 @@ test "OOL spillover: burst round-trips and ring wrap-around leak zero FDs" {
         // Spot-check start, middle, and end + full slice equality.
         try std.testing.expectEqualSlices(u8, large_buf, m2.data);
     }
+
+    const fds_after = try test_helpers.countOpenFds();
+    try std.testing.expectEqual(fds_before, fds_after);
+}
+
+test "OOL spillover: non-blocking SOCK_DGRAM sendFd/recvFd and EAGAIN poll retry" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const sv = try test_helpers.createNonBlockingUnixDgramPair();
+    defer _ = std.posix.system.close(sv[0]);
+    defer _ = std.posix.system.close(sv[1]);
+
+    const fds_before = try test_helpers.countOpenFds();
+
+    // 1. Full OOL round-trip over SOCK_NONBLOCK socketpair.
+    {
+        var ring = try sandbox.HardenedRingBuffer.create(4096, .{ .value = 0, .tier = 0 }, .trusted);
+        defer ring.destroy();
+
+        const payload_len: usize = 8192;
+        const payload = try std.testing.allocator.alloc(u8, payload_len);
+        defer std.testing.allocator.free(payload);
+        test_helpers.fillPattern(payload, 0x3C);
+
+        const res = try sendHardened(&ring, sv[0], payload, .{});
+        try std.testing.expectEqual(DeliveryMode.ool_memfd, res.mode);
+
+        var msg = (try recvHardened(&ring, sv[1], std.testing.allocator, .{})) orelse return error.TestExpectedMessage;
+        defer msg.release();
+        try std.testing.expect(msg.is_ool);
+        try std.testing.expectEqualSlices(u8, payload, msg.data);
+    }
+
+    // 2. Delayed sender forces recvFd to hit EAGAIN on SOCK_NONBLOCK and wake via poll(POLLIN).
+    {
+        const created = try linux_ool.createSealedMemfd("delayed-nonblock-fd");
+        defer _ = std.posix.system.close(created.fd);
+
+        const DelayedSender = struct {
+            fn run(sock: i32, fd: i32) void {
+                var ts = std.os.linux.timespec{ .sec = 0, .nsec = 30 * 1000 * 1000 };
+                _ = std.os.linux.nanosleep(&ts, null);
+                linux_ool.sendFd(sock, fd) catch {};
+            }
+        };
+
+        const thread = try std.Thread.spawn(.{}, DelayedSender.run, .{ sv[0], created.fd });
+        defer thread.join();
+
+        const received_fd = try linux_ool.recvFd(sv[1]);
+        defer _ = std.posix.system.close(received_fd);
+        try std.testing.expect(received_fd >= 0);
+        try std.testing.expectEqual(@as(u64, "delayed-nonblock-fd".len), try linux_ool.getMemfdSize(received_fd));
+    }
+
+    // 3. Empty SOCK_NONBLOCK socket hits EAGAIN and fails cleanly after bounded poll retries.
+    try std.testing.expectError(error.FdRecvFailed, linux_ool.recvFdWithPoll(sv[1], 10, 2));
 
     const fds_after = try test_helpers.countOpenFds();
     try std.testing.expectEqual(fds_before, fds_after);

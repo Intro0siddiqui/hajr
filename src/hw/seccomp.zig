@@ -100,6 +100,7 @@ const SYS_READLINK: u32 = if (builtin.cpu.arch == .aarch64) 0 else 89;
 const SYS_CHMOD: u32 = if (is_64) 90 else 15;
 const SYS_FCHMOD: u32 = if (is_64) 91 else 124;
 const SYS_CHOWN: u32 = if (is_64) 92 else 182;
+const SYS_FCHOWN: u32 = @intFromEnum(std.os.linux.SYS.fchown);
 const SYS_UMASK: u32 = if (is_64) 95 else 60;
 const SYS_GETTIMEOFDAY: u32 = if (is_64) 96 else 169;
 const SYS_GETUID: u32 = if (is_64) 102 else 24;
@@ -141,7 +142,7 @@ const SYS_UNLINKAT: u32 = if (is_64) 263 else 292;
 const SYS_RENAMEAT: u32 = if (is_64) 264 else 302;
 const SYS_READLINKAT: u32 = if (is_64) 265 else 296;
 const SYS_FCHMODAT: u32 = if (is_64) 268 else 299;
-const SYS_FCHOWNAT: u32 = if (is_64) 260 else 290;
+const SYS_FCHOWNAT: u32 = @intFromEnum(std.os.linux.SYS.fchownat);
 const SYS_FACCESSAT: u32 = if (builtin.cpu.arch == .aarch64) 48 else 269;
 const SYS_FACCESSAT2: u32 = 439;
 const SYS_OPENAT2: u32 = if (is_64) 437 else 0; // arm64 may not have this
@@ -400,69 +401,68 @@ const web_process_filter = buildWebProcessFilter(SECCOMP_RET_KILL_PROCESS);
 const network_process_filter = buildFilter(&[_]u32{
     // === All of web process syscalls ===
     // Memory management
-    SYS_MMAP,                   SYS_MUNMAP,                  SYS_MPROTECT,           SYS_BRK,                    SYS_MADVISE,
-    SYS_MREMAP,                 SYS_MSYNC,                   SYS_MLOCK,              SYS_MUNLOCK,                SYS_MEMFD_CREATE,
+    SYS_MMAP,                   SYS_MUNMAP,                 SYS_MPROTECT,               SYS_BRK,                     SYS_MADVISE,
+    SYS_MREMAP,                 SYS_MSYNC,                  SYS_MLOCK,                  SYS_MUNLOCK,                 SYS_MEMFD_CREATE,
 
     // Basic I/O
-    SYS_READ,                   SYS_WRITE,                   SYS_CLOSE,              SYS_OPENAT,                 SYS_FSTAT,
-    SYS_NEWFSTATAT,             SYS_READLINK,                SYS_READLINKAT,         SYS_GETDENTS64,             SYS_LSEEK,
-    SYS_PREAD64,                SYS_PWRITE64,                SYS_READV,              SYS_WRITEV,                 SYS_PREADV,
-    SYS_PWRITEV,                SYS_DUP,                     SYS_DUP2,               SYS_DUP3,                   SYS_FSYNC,
-    SYS_FDATASYNC,              SYS_STATX,                   SYS_FALLOCATE,          SYS_FTRUNCATE,              SYS_STAT,
-    SYS_LSTAT,                  SYS_STATFS,                  SYS_FSTATFS,            SYS_UNLINK,                 SYS_UNLINKAT,
-    SYS_RMDIR,                  SYS_RENAME,                  SYS_RENAMEAT,           SYS_RENAMEAT2,              SYS_MKDIR,
-    SYS_MKDIRAT,                SYS_CHMOD,                   SYS_FCHMOD,             SYS_FCHMODAT,               SYS_UTIMENSAT,
-    SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,         SYS_CLOSE_RANGE,
+    SYS_READ,                   SYS_WRITE,                  SYS_CLOSE,                  SYS_OPENAT,                  SYS_FSTAT,
+    SYS_NEWFSTATAT,             SYS_READLINK,               SYS_READLINKAT,             SYS_GETDENTS64,              SYS_LSEEK,
+    SYS_PREAD64,                SYS_PWRITE64,               SYS_READV,                  SYS_WRITEV,                  SYS_PREADV,
+    SYS_PWRITEV,                SYS_DUP,                    SYS_DUP2,                   SYS_DUP3,                    SYS_FSYNC,
+    SYS_FDATASYNC,              SYS_STATX,                  SYS_FALLOCATE,              SYS_FTRUNCATE,               SYS_STAT,
+    SYS_LSTAT,                  SYS_STATFS,                 SYS_FSTATFS,                SYS_UNLINK,                  SYS_UNLINKAT,
+    SYS_RMDIR,                  SYS_RENAME,                 SYS_RENAMEAT,               SYS_RENAMEAT2,               SYS_MKDIR,
+    SYS_MKDIRAT,                SYS_CHMOD,                  SYS_FCHMOD,                 SYS_FCHMODAT,                SYS_FCHOWN,
+    SYS_FCHOWNAT,               SYS_UTIMENSAT,              SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,
+    SYS_CLOSE_RANGE,
 
     // IPC / event loop
-               SYS_EPOLL_CREATE1,
-    SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_PIPE,               SYS_PIPE2,                  SYS_FCNTL,
-    SYS_IOCTL,                  SYS_EVENTFD2,                SYS_SOCKETPAIR,         SYS_POLL,                   SYS_PPOLL,
-    SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,       SYS_INOTIFY_RM_WATCH,   SYS_TIMERFD_CREATE,         SYS_TIMERFD_SETTIME,
-    SYS_TIMERFD_GETTIME,        SYS_SIGNALFD4,               SYS_SOCKET,             SYS_CONNECT,                SYS_GETPEERNAME,
-    SYS_GETSOCKNAME,            SYS_SENDTO,                  SYS_RECVFROM,           SYS_SENDMSG,                SYS_RECVMSG,
-    SYS_SENDMMSG,               SYS_RECVMMSG,                SYS_SHUTDOWN,           SYS_GETSOCKOPT,             SYS_SETSOCKOPT,
+               SYS_EPOLL_CREATE1,          SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_PIPE,
+    SYS_PIPE2,                  SYS_FCNTL,                  SYS_IOCTL,                  SYS_EVENTFD2,                SYS_SOCKETPAIR,
+    SYS_POLL,                   SYS_PPOLL,                  SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,       SYS_INOTIFY_RM_WATCH,
+    SYS_TIMERFD_CREATE,         SYS_TIMERFD_SETTIME,        SYS_TIMERFD_GETTIME,        SYS_SIGNALFD4,               SYS_SOCKET,
+    SYS_CONNECT,                SYS_GETPEERNAME,            SYS_GETSOCKNAME,            SYS_SENDTO,                  SYS_RECVFROM,
+    SYS_SENDMSG,                SYS_RECVMSG,                SYS_SENDMMSG,               SYS_RECVMMSG,                SYS_SHUTDOWN,
+    SYS_GETSOCKOPT,             SYS_SETSOCKOPT,
 
     // Thread management
-    SYS_CLONE,                  SYS_CLONE3,                  SYS_SET_TID_ADDRESS,    SYS_SET_ROBUST_LIST,        SYS_GET_ROBUST_LIST,
-    SYS_FUTEX,                  SYS_GETTID,                  SYS_TGKILL,             SYS_TKILL,
+                SYS_CLONE,                  SYS_CLONE3,                  SYS_SET_TID_ADDRESS,
+    SYS_SET_ROBUST_LIST,        SYS_GET_ROBUST_LIST,        SYS_FUTEX,                  SYS_GETTID,                  SYS_TGKILL,
+    SYS_TKILL,
 
     // Signals
-                     SYS_RT_SIGRETURN,
-    SYS_RT_SIGACTION,           SYS_RT_SIGPROCMASK,          SYS_RT_SIGSUSPEND,      SYS_SIGALTSTACK,
+                     SYS_RT_SIGRETURN,           SYS_RT_SIGACTION,           SYS_RT_SIGPROCMASK,          SYS_RT_SIGSUSPEND,
+    SYS_SIGALTSTACK,
 
     // Time
-               SYS_CLOCK_GETTIME,
-    SYS_GETTIMEOFDAY,           SYS_CLOCK_NANOSLEEP,
+               SYS_CLOCK_GETTIME,          SYS_GETTIMEOFDAY,           SYS_CLOCK_NANOSLEEP,
 
     // Process
-            SYS_GETPID,             SYS_GETPPID,                SYS_GETUID,
-    SYS_GETGID,                 SYS_GETEUID,                 SYS_GETEGID,            SYS_GETRESUID,              SYS_GETRESGID,
-    SYS_EXIT_GROUP,             SYS_EXIT,                    SYS_PRCTL,              SYS_ARCH_PRCTL,
+            SYS_GETPID,
+    SYS_GETPPID,                SYS_GETUID,                 SYS_GETGID,                 SYS_GETEUID,                 SYS_GETEGID,
+    SYS_GETRESUID,              SYS_GETRESGID,              SYS_EXIT_GROUP,             SYS_EXIT,                    SYS_PRCTL,
+    SYS_ARCH_PRCTL,
 
     // Misc
-                SYS_GETRANDOM,
-    SYS_SCHED_YIELD,            SYS_SCHED_SETATTR,           SYS_SCHED_GETATTR,      SYS_SCHED_SETAFFINITY,      SYS_SCHED_GETAFFINITY,
-    SYS_SCHED_SETPARAM,         SYS_SCHED_GETPARAM,          SYS_SCHED_SETSCHEDULER, SYS_SCHED_GETSCHEDULER,     SYS_SCHED_GET_PRIORITY_MAX,
-    SYS_SCHED_GET_PRIORITY_MIN, SYS_SETPRIORITY,             SYS_GETPRIORITY,        SYS_SYSINFO,                SYS_UNAME,
-    SYS_RSEQ,                   SYS_RESTART_SYSCALL,         SYS_ACCESS,             SYS_UMASK,                  SYS_GETCWD,
-    SYS_CHDIR,                  SYS_GETRUSAGE,               SYS_PRLIMIT64,
+                SYS_GETRANDOM,              SYS_SCHED_YIELD,            SYS_SCHED_SETATTR,           SYS_SCHED_GETATTR,
+    SYS_SCHED_SETAFFINITY,      SYS_SCHED_GETAFFINITY,      SYS_SCHED_SETPARAM,         SYS_SCHED_GETPARAM,          SYS_SCHED_SETSCHEDULER,
+    SYS_SCHED_GETSCHEDULER,     SYS_SCHED_GET_PRIORITY_MAX, SYS_SCHED_GET_PRIORITY_MIN, SYS_SETPRIORITY,             SYS_GETPRIORITY,
+    SYS_SYSINFO,                SYS_UNAME,                  SYS_RSEQ,                   SYS_RESTART_SYSCALL,         SYS_ACCESS,
+    SYS_UMASK,                  SYS_GETCWD,                 SYS_CHDIR,                  SYS_GETRUSAGE,               SYS_PRLIMIT64,
 
     // MPK
-             SYS_PKEY_ALLOC,             SYS_PKEY_FREE,
-    SYS_PKEY_MPROTECT,
+    SYS_PKEY_ALLOC,             SYS_PKEY_FREE,              SYS_PKEY_MPROTECT,
 
     // Landlock
-             SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE,  SYS_LANDLOCK_RESTRICT_SELF,
+             SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE,
+    SYS_LANDLOCK_RESTRICT_SELF,
 
     // === Networking (additional server/binding syscalls) ===
-    SYS_BIND,
-    SYS_LISTEN,                 SYS_ACCEPT,                  SYS_ACCEPT4,
+    SYS_BIND,                   SYS_LISTEN,                 SYS_ACCEPT,                  SYS_ACCEPT4,
 
     // === Hajr IPC (FD transfer + cross-process read) ===
-               SYS_PIDFD_GETFD,            SYS_PROCESS_VM_READV,
-    SYS_PROCESS_VM_WRITEV,      SYS_DUP3,                    SYS_CLOSE_RANGE,        SYS_IO_URING_SETUP,         SYS_IO_URING_ENTER,
-    SYS_IO_URING_REGISTER,
+    SYS_PIDFD_GETFD,            SYS_PROCESS_VM_READV,       SYS_PROCESS_VM_WRITEV,      SYS_DUP3,                    SYS_CLOSE_RANGE,
+    SYS_IO_URING_SETUP,         SYS_IO_URING_ENTER,         SYS_IO_URING_REGISTER,
 });
 
 /// GPUProcess: minimal — memory + IPC only (closest to original jit_allowed)
@@ -518,43 +518,42 @@ const minimal_filter = buildFilter(&[_]u32{
 const web_process_debug_filter = buildWebProcessFilter(SECCOMP_RET_LOG);
 
 const network_process_debug_filter = buildFilterWithAction(&[_]u32{
-    SYS_MMAP,                   SYS_MUNMAP,                  SYS_MPROTECT,           SYS_BRK,                    SYS_MADVISE,
-    SYS_MREMAP,                 SYS_MSYNC,                   SYS_MLOCK,              SYS_MUNLOCK,                SYS_MEMFD_CREATE,
-    SYS_READ,                   SYS_WRITE,                   SYS_CLOSE,              SYS_OPENAT,                 SYS_FSTAT,
-    SYS_NEWFSTATAT,             SYS_READLINK,                SYS_READLINKAT,         SYS_GETDENTS64,             SYS_LSEEK,
-    SYS_PREAD64,                SYS_PWRITE64,                SYS_READV,              SYS_WRITEV,                 SYS_PREADV,
-    SYS_PWRITEV,                SYS_DUP,                     SYS_DUP2,               SYS_DUP3,                   SYS_FSYNC,
-    SYS_FDATASYNC,              SYS_STATX,                   SYS_FALLOCATE,          SYS_FTRUNCATE,              SYS_STAT,
-    SYS_LSTAT,                  SYS_STATFS,                  SYS_FSTATFS,            SYS_UNLINK,                 SYS_UNLINKAT,
-    SYS_RMDIR,                  SYS_RENAME,                  SYS_RENAMEAT,           SYS_RENAMEAT2,              SYS_MKDIR,
-    SYS_MKDIRAT,                SYS_CHMOD,                   SYS_FCHMOD,             SYS_FCHMODAT,               SYS_UTIMENSAT,
-    SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,         SYS_CLOSE_RANGE,            SYS_EPOLL_CREATE1,
-    SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_PIPE,               SYS_PIPE2,                  SYS_FCNTL,
-    SYS_IOCTL,                  SYS_EVENTFD2,                SYS_SOCKETPAIR,         SYS_POLL,                   SYS_PPOLL,
-    SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,       SYS_INOTIFY_RM_WATCH,   SYS_TIMERFD_CREATE,         SYS_TIMERFD_SETTIME,
-    SYS_TIMERFD_GETTIME,        SYS_SIGNALFD4,               SYS_SOCKET,             SYS_CONNECT,                SYS_GETPEERNAME,
-    SYS_GETSOCKNAME,            SYS_SENDTO,                  SYS_RECVFROM,           SYS_SENDMSG,                SYS_RECVMSG,
-    SYS_SENDMMSG,               SYS_RECVMMSG,                SYS_SHUTDOWN,           SYS_GETSOCKOPT,             SYS_SETSOCKOPT,
-    SYS_CLONE,                  SYS_CLONE3,                  SYS_SET_TID_ADDRESS,    SYS_SET_ROBUST_LIST,        SYS_GET_ROBUST_LIST,
-    SYS_FUTEX,                  SYS_GETTID,                  SYS_TGKILL,             SYS_TKILL,                  SYS_RT_SIGRETURN,
-    SYS_RT_SIGACTION,           SYS_RT_SIGPROCMASK,          SYS_RT_SIGSUSPEND,      SYS_SIGALTSTACK,            SYS_CLOCK_GETTIME,
-    SYS_GETTIMEOFDAY,           SYS_CLOCK_NANOSLEEP,         SYS_GETPID,             SYS_GETPPID,                SYS_GETUID,
-    SYS_GETGID,                 SYS_GETEUID,                 SYS_GETEGID,            SYS_GETRESUID,              SYS_GETRESGID,
-    SYS_EXIT_GROUP,             SYS_EXIT,                    SYS_PRCTL,              SYS_ARCH_PRCTL,             SYS_GETRANDOM,
-    SYS_SCHED_YIELD,            SYS_SCHED_SETATTR,           SYS_SCHED_GETATTR,      SYS_SCHED_SETAFFINITY,      SYS_SCHED_GETAFFINITY,
-    SYS_SCHED_SETPARAM,         SYS_SCHED_GETPARAM,          SYS_SCHED_SETSCHEDULER, SYS_SCHED_GETSCHEDULER,     SYS_SCHED_GET_PRIORITY_MAX,
-    SYS_SCHED_GET_PRIORITY_MIN, SYS_SETPRIORITY,             SYS_GETPRIORITY,        SYS_SYSINFO,                SYS_UNAME,
-    SYS_RSEQ,                   SYS_RESTART_SYSCALL,         SYS_ACCESS,             SYS_UMASK,                  SYS_GETCWD,
-    SYS_CHDIR,                  SYS_GETRUSAGE,               SYS_PRLIMIT64,          SYS_PKEY_ALLOC,             SYS_PKEY_FREE,
-    SYS_PKEY_MPROTECT,          SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE,  SYS_LANDLOCK_RESTRICT_SELF,
+    SYS_MMAP,                   SYS_MUNMAP,                 SYS_MPROTECT,               SYS_BRK,                     SYS_MADVISE,
+    SYS_MREMAP,                 SYS_MSYNC,                  SYS_MLOCK,                  SYS_MUNLOCK,                 SYS_MEMFD_CREATE,
+    SYS_READ,                   SYS_WRITE,                  SYS_CLOSE,                  SYS_OPENAT,                  SYS_FSTAT,
+    SYS_NEWFSTATAT,             SYS_READLINK,               SYS_READLINKAT,             SYS_GETDENTS64,              SYS_LSEEK,
+    SYS_PREAD64,                SYS_PWRITE64,               SYS_READV,                  SYS_WRITEV,                  SYS_PREADV,
+    SYS_PWRITEV,                SYS_DUP,                    SYS_DUP2,                   SYS_DUP3,                    SYS_FSYNC,
+    SYS_FDATASYNC,              SYS_STATX,                  SYS_FALLOCATE,              SYS_FTRUNCATE,               SYS_STAT,
+    SYS_LSTAT,                  SYS_STATFS,                 SYS_FSTATFS,                SYS_UNLINK,                  SYS_UNLINKAT,
+    SYS_RMDIR,                  SYS_RENAME,                 SYS_RENAMEAT,               SYS_RENAMEAT2,               SYS_MKDIR,
+    SYS_MKDIRAT,                SYS_CHMOD,                  SYS_FCHMOD,                 SYS_FCHMODAT,                SYS_FCHOWN,
+    SYS_FCHOWNAT,               SYS_UTIMENSAT,              SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,
+    SYS_CLOSE_RANGE,            SYS_EPOLL_CREATE1,          SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_PIPE,
+    SYS_PIPE2,                  SYS_FCNTL,                  SYS_IOCTL,                  SYS_EVENTFD2,                SYS_SOCKETPAIR,
+    SYS_POLL,                   SYS_PPOLL,                  SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,       SYS_INOTIFY_RM_WATCH,
+    SYS_TIMERFD_CREATE,         SYS_TIMERFD_SETTIME,        SYS_TIMERFD_GETTIME,        SYS_SIGNALFD4,               SYS_SOCKET,
+    SYS_CONNECT,                SYS_GETPEERNAME,            SYS_GETSOCKNAME,            SYS_SENDTO,                  SYS_RECVFROM,
+    SYS_SENDMSG,                SYS_RECVMSG,                SYS_SENDMMSG,               SYS_RECVMMSG,                SYS_SHUTDOWN,
+    SYS_GETSOCKOPT,             SYS_SETSOCKOPT,             SYS_CLONE,                  SYS_CLONE3,                  SYS_SET_TID_ADDRESS,
+    SYS_SET_ROBUST_LIST,        SYS_GET_ROBUST_LIST,        SYS_FUTEX,                  SYS_GETTID,                  SYS_TGKILL,
+    SYS_TKILL,                  SYS_RT_SIGRETURN,           SYS_RT_SIGACTION,           SYS_RT_SIGPROCMASK,          SYS_RT_SIGSUSPEND,
+    SYS_SIGALTSTACK,            SYS_CLOCK_GETTIME,          SYS_GETTIMEOFDAY,           SYS_CLOCK_NANOSLEEP,         SYS_GETPID,
+    SYS_GETPPID,                SYS_GETUID,                 SYS_GETGID,                 SYS_GETEUID,                 SYS_GETEGID,
+    SYS_GETRESUID,              SYS_GETRESGID,              SYS_EXIT_GROUP,             SYS_EXIT,                    SYS_PRCTL,
+    SYS_ARCH_PRCTL,             SYS_GETRANDOM,              SYS_SCHED_YIELD,            SYS_SCHED_SETATTR,           SYS_SCHED_GETATTR,
+    SYS_SCHED_SETAFFINITY,      SYS_SCHED_GETAFFINITY,      SYS_SCHED_SETPARAM,         SYS_SCHED_GETPARAM,          SYS_SCHED_SETSCHEDULER,
+    SYS_SCHED_GETSCHEDULER,     SYS_SCHED_GET_PRIORITY_MAX, SYS_SCHED_GET_PRIORITY_MIN, SYS_SETPRIORITY,             SYS_GETPRIORITY,
+    SYS_SYSINFO,                SYS_UNAME,                  SYS_RSEQ,                   SYS_RESTART_SYSCALL,         SYS_ACCESS,
+    SYS_UMASK,                  SYS_GETCWD,                 SYS_CHDIR,                  SYS_GETRUSAGE,               SYS_PRLIMIT64,
+    SYS_PKEY_ALLOC,             SYS_PKEY_FREE,              SYS_PKEY_MPROTECT,          SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE,
+    SYS_LANDLOCK_RESTRICT_SELF,
     // === Networking (additional server/binding syscalls) ===
-    SYS_BIND,
-    SYS_LISTEN,                 SYS_ACCEPT,                  SYS_ACCEPT4,
+    SYS_BIND,                   SYS_LISTEN,                 SYS_ACCEPT,                  SYS_ACCEPT4,
 
     // === Hajr IPC (FD transfer + cross-process read) ===
-               SYS_PIDFD_GETFD,            SYS_PROCESS_VM_READV,
-    SYS_PROCESS_VM_WRITEV,      SYS_DUP3,                    SYS_CLOSE_RANGE,        SYS_IO_URING_SETUP,         SYS_IO_URING_ENTER,
-    SYS_IO_URING_REGISTER,
+    SYS_PIDFD_GETFD,            SYS_PROCESS_VM_READV,       SYS_PROCESS_VM_WRITEV,      SYS_DUP3,                    SYS_CLOSE_RANGE,
+    SYS_IO_URING_SETUP,         SYS_IO_URING_ENTER,         SYS_IO_URING_REGISTER,
 }, SECCOMP_RET_LOG);
 
 const gpu_process_debug_filter = buildFilterWithAction(&[_]u32{
@@ -650,6 +649,8 @@ test "seccomp syscall constants — x86_64 values" {
     try std.testing.expectEqual(@as(u32, 311), SYS_PROCESS_VM_WRITEV);
     try std.testing.expectEqual(@as(u32, 292), SYS_DUP3);
     try std.testing.expectEqual(@as(u32, 436), SYS_CLOSE_RANGE);
+    try std.testing.expectEqual(@as(u32, 93), SYS_FCHOWN);
+    try std.testing.expectEqual(@as(u32, 260), SYS_FCHOWNAT);
 }
 
 test "seccomp syscall constants — aarch64 values" {
@@ -660,6 +661,8 @@ test "seccomp syscall constants — aarch64 values" {
     try std.testing.expectEqual(@as(u32, 271), SYS_PROCESS_VM_WRITEV);
     try std.testing.expectEqual(@as(u32, 24), SYS_DUP3);
     try std.testing.expectEqual(@as(u32, 436), SYS_CLOSE_RANGE);
+    try std.testing.expectEqual(@as(u32, 55), SYS_FCHOWN);
+    try std.testing.expectEqual(@as(u32, 54), SYS_FCHOWNAT);
 }
 
 test "seccomp network filter — contains pidfd_getfd" {
@@ -946,4 +949,15 @@ test "seccomp filter layout — web process" {
     try std.testing.expect(web_process_filter[web_process_filter.len - 2].k == (SECCOMP_RET_ERRNO | 1));
     try std.testing.expect(web_process_filter[web_process_filter.len - 3].k == SECCOMP_RET_KILL_PROCESS);
     try std.testing.expectEqual(@as(u8, 0), web_process_filter[1].jt);
+}
+
+test "seccomp network filters — allow fchown and fchownat for SQLite/GLib profile writes" {
+    const fchown_nr: u32 = @intFromEnum(std.os.linux.SYS.fchown);
+    const fchownat_nr: u32 = @intFromEnum(std.os.linux.SYS.fchownat);
+    try std.testing.expectEqual(fchown_nr, SYS_FCHOWN);
+    try std.testing.expectEqual(fchownat_nr, SYS_FCHOWNAT);
+    try std.testing.expect(scanBpfForSyscall(&network_process_filter, fchown_nr));
+    try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, fchown_nr));
+    try std.testing.expect(scanBpfForSyscall(&network_process_filter, fchownat_nr));
+    try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, fchownat_nr));
 }
