@@ -17,6 +17,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sandbox = @import("../core/sandbox.zig");
+const comptime_safety = @import("../comptime_safety.zig");
 
 /// Magic tag ("HOOL") identifying framed inline/OOL messages in the ring.
 pub const FRAME_MAGIC: u32 = 0x484F4F4C;
@@ -41,6 +42,9 @@ comptime {
     if (@sizeOf(OolFrameHeader) != 16) {
         @compileError("OolFrameHeader must be exactly 16 bytes");
     }
+    comptime_safety.assertPod(OolFrameHeader);
+    comptime_safety.assertNoPointers(OolConfig);
+    comptime_safety.assertNoPointers(SendResult);
 }
 
 /// Configuration for OOL spillover behavior.
