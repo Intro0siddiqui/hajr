@@ -483,7 +483,7 @@ fn getEnvSlice(name: [*:0]const u8) ?[]const u8 {
 ///
 /// Must be populated in place via `populate` or `populateWithEnv` so dynamic
 /// `PathRule.path` pointers remain valid for the lifetime of the struct.
-pub const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
+const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
     const landlock = @import("landlock.zig");
     const max_rules = 48;
     const max_path_bytes = 8192;

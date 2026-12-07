@@ -31,6 +31,9 @@ Add these `extern "C"` declarations in a header (e.g. `hajr_ffi.h`):
 #ifndef HAJR_FFI_H
 #define HAJR_FFI_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -172,18 +175,18 @@ int hajr_ipc_send_fd(HajrRing* ring, int fd);
 // Out-Of-Line (OOL) memfd Spillover (additive, backwards-compatible)
 typedef struct {
     const unsigned char* data;
-    unsigned long        length;
+    size_t               length;
     bool                 is_ool;
     int                  memfd;
-    unsigned long        _backing_len;
+    size_t               _backing_len;
 } HajrOolMessage;
 
 // Default spillover threshold for a ring (ring_capacity / 2).
-unsigned long hajr_ipc_ool_threshold(HajrRing* ring);
+size_t hajr_ipc_ool_threshold(HajrRing* ring);
 
 // Send framed payload; spills payloads > threshold to sealed memfd via SCM_RIGHTS.
 // Returns: 1 = inline, 2 = OOL memfd, 0 = full, -1 = invalid arg, -2 = poisoned, -3 = too large, -4 = OS error
-int hajr_ipc_send_with_ool(HajrRing* ring, int fd_sock, const unsigned char* data, unsigned long length);
+int hajr_ipc_send_with_ool(HajrRing* ring, int fd_sock, const unsigned char* data, size_t length);
 
 // Receive framed payload (inline or read-only mmap'd OOL memfd).
 // Returns: 1 = inline, 2 = OOL memfd, 0 = empty, -1 = invalid arg, -2 = poisoned, -3 = corrupt/size error, -4 = OS error
