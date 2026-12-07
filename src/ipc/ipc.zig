@@ -8,6 +8,7 @@ const atomic = std.atomic;
 const crc = std.hash.crc;
 const hw = @import("../hw/mod.zig");
 const sandbox = @import("../core/sandbox.zig");
+const comptime_safety = @import("../comptime_safety.zig");
 
 // ============================================================================
 // IPC Architecture
@@ -97,6 +98,11 @@ pub const RingSlot = struct {
     /// Payload data (inline for small messages)
     payload: [MAX_MESSAGE_SIZE - @sizeOf(IpcHeader)]u8,
 };
+
+comptime {
+    comptime_safety.assertPod(IpcHeader);
+    comptime_safety.assertNoPointers(RingSlot);
+}
 
 /// Maximum wait iterations before timing out on a full/empty ring
 const MAX_WAIT_ITERS: usize = 1000;

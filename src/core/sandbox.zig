@@ -10,6 +10,7 @@ const std = @import("std");
 const posix = std.posix;
 const builtin = @import("builtin");
 const hw = @import("../hw/mod.zig");
+const comptime_safety = @import("../comptime_safety.zig");
 
 // ============================================================================
 // Architecture Overview
@@ -128,6 +129,11 @@ pub const RingMetadata = extern struct {
     /// Padding to fill 64 bytes (8 + 1 + 4 + 51 = 64)
     _pad3: [51]u8 = [1]u8{0} ** 51,
 };
+
+comptime {
+    comptime_safety.assertPod(RingMetadata);
+    comptime_safety.assertNoPointers(HardwareProtection.Key);
+}
 
 /// Hardened ring buffer for IPC between sandbox tiers
 pub const HardenedRingBuffer = struct {
