@@ -31,217 +31,193 @@ const native_arch: u32 = switch (builtin.cpu.arch) {
     else => @compileError("unsupported architecture"),
 };
 
-const is_64: bool = builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64;
+fn sys(comptime name: []const u8) u32 {
+    return @intFromEnum(@field(std.os.linux.SYS, name));
+}
+
+fn sysOrFallback(comptime primary: []const u8, comptime fallback: []const u8) u32 {
+    if (@hasField(std.os.linux.SYS, primary)) {
+        return @intFromEnum(@field(std.os.linux.SYS, primary));
+    }
+    return @intFromEnum(@field(std.os.linux.SYS, fallback));
+}
 
 // ============================================================================
-// Syscall number constants — x86_64 (64-bit) and aarch64
+// Syscall number constants — derived from std.os.linux.SYS per architecture
 // ============================================================================
 
 // --- Basic I/O ---
-const SYS_READ: u32 = if (is_64) 0 else 3;
-const SYS_WRITE: u32 = if (is_64) 1 else 4;
-const SYS_OPEN: u32 = if (is_64) 2 else 5;
-const SYS_CLOSE: u32 = if (is_64) 3 else 6;
-const SYS_FSTAT: u32 = if (is_64) 5 else 197;
-const SYS_LSEEK: u32 = if (is_64) 8 else 199;
-const SYS_MMAP: u32 = if (is_64) 9 else 192;
-const SYS_MPROTECT: u32 = if (is_64) 10 else 125;
-const SYS_MUNMAP: u32 = if (is_64) 11 else 91;
-const SYS_BRK: u32 = if (is_64) 12 else 45;
-const SYS_IOCTL: u32 = if (is_64) 16 else 54;
-const SYS_ACCESS: u32 = if (is_64) 21 else 33;
-const SYS_PIPE: u32 = if (builtin.cpu.arch == .aarch64) 0 else 22;
-const SYS_DUP2: u32 = if (is_64) 33 else 90;
-const SYS_USLEEP: u32 = if (is_64) 35 else 158; // maps to nanosleep on 64-bit
-const SYS_NANOSLEEP: u32 = if (is_64) 35 else 162;
-const SYS_GETPID: u32 = if (is_64) 39 else 20;
-const SYS_SOCKET: u32 = if (is_64) 41 else 97;
-const SYS_CONNECT: u32 = if (is_64) 42 else 98;
-const SYS_ACCEPT: u32 = if (is_64) 43 else 30;
-const SYS_SENDTO: u32 = if (is_64) 44 else 133;
-const SYS_RECVFROM: u32 = if (is_64) 45 else 125;
-const SYS_SENDMSG: u32 = if (is_64) 46 else 146;
-const SYS_RECVMSG: u32 = if (is_64) 47 else 147;
-const SYS_SENDMMSG: u32 = if (builtin.cpu.arch == .aarch64) 269 else 307;
-const SYS_RECVMMSG: u32 = if (builtin.cpu.arch == .aarch64) 243 else 299;
-const SYS_SHUTDOWN: u32 = if (is_64) 48 else 137;
-const SYS_BIND: u32 = if (is_64) 49 else 104;
-const SYS_LISTEN: u32 = if (is_64) 50 else 106;
-const SYS_GETSOCKNAME: u32 = if (is_64) 51 else 118;
-const SYS_GETPEERNAME: u32 = if (is_64) 52 else 119;
-const SYS_SOCKETPAIR: u32 = if (is_64) 53 else 135;
-const SYS_SETSOCKOPT: u32 = if (is_64) 54 else 105;
-const SYS_GETSOCKOPT: u32 = if (is_64) 55 else 118;
-const SYS_CLONE: u32 = if (is_64) 56 else 120;
-const SYS_CLONE3: u32 = 435;
-const SYS_FORK: u32 = if (is_64) 57 else 2;
-const SYS_VFORK: u32 = if (is_64) 58 else 190;
-const SYS_EXECVE: u32 = if (is_64) 59 else 11;
-const SYS_EXIT: u32 = if (is_64) 60 else 1;
-const SYS_WAIT4: u32 = if (is_64) 61 else 114;
-const SYS_KILL: u32 = if (is_64) 62 else 37;
-const SYS_UNAME: u32 = if (is_64) 63 else 122;
-const SYS_FCNTL: u32 = if (is_64) 72 else 92;
-const SYS_FLOCK: u32 = if (is_64) 73 else 195;
-const SYS_FSYNC: u32 = if (is_64) 74 else 118;
-const SYS_FDATASYNC: u32 = if (is_64) 75 else 120;
-const SYS_TRUNCATE: u32 = if (is_64) 76 else 193;
-const SYS_FTRUNCATE: u32 = if (is_64) 77 else 194;
-const SYS_GETDENTS: u32 = if (is_64) 78 else 141;
-const SYS_GETCWD: u32 = if (is_64) 79 else 183;
-const SYS_CHDIR: u32 = if (is_64) 80 else 12;
-const SYS_FCHDIR: u32 = if (is_64) 81 else 133;
-const SYS_RENAME: u32 = if (is_64) 82 else 38;
-const SYS_MKDIR: u32 = if (is_64) 83 else 39;
-const SYS_RMDIR: u32 = if (is_64) 84 else 40;
-const SYS_CREAT: u32 = if (is_64) 85 else 8;
-const SYS_UNLINK: u32 = if (is_64) 87 else 10;
-const SYS_READLINK: u32 = if (builtin.cpu.arch == .aarch64) 0 else 89;
-const SYS_CHMOD: u32 = if (is_64) 90 else 15;
-const SYS_FCHMOD: u32 = if (is_64) 91 else 124;
-const SYS_CHOWN: u32 = if (is_64) 92 else 182;
-const SYS_FCHOWN: u32 = @intFromEnum(std.os.linux.SYS.fchown);
-const SYS_UMASK: u32 = if (is_64) 95 else 60;
-const SYS_GETTIMEOFDAY: u32 = if (is_64) 96 else 169;
-const SYS_GETUID: u32 = if (is_64) 102 else 24;
-const SYS_GETGID: u32 = if (is_64) 104 else 47;
-const SYS_GETEUID: u32 = if (is_64) 107 else 31;
-const SYS_GETEGID: u32 = if (is_64) 108 else 49;
-const SYS_GETRESUID: u32 = if (builtin.cpu.arch == .aarch64) 148 else if (is_64) 118 else 165;
-const SYS_GETRESGID: u32 = if (builtin.cpu.arch == .aarch64) 150 else if (is_64) 120 else 171;
-const SYS_SETUID: u32 = if (is_64) 105 else 23;
-const SYS_SETGID: u32 = if (is_64) 106 else 46;
-const SYS_GETPGID: u32 = if (is_64) 121 else 45;
-const SYS_SETPGID: u32 = if (is_64) 109 else 39;
-const SYS_SETSID: u32 = if (is_64) 112 else 66;
-const SYS_GETPPID: u32 = if (is_64) 110 else 64;
-const SYS_SETFSUID: u32 = if (is_64) 138 else 138;
-const SYS_SETFSGID: u32 = if (is_64) 139 else 139;
-const SYS_GETTID: u32 = if (is_64) 186 else 207;
-const SYS_TGKILL: u32 = if (is_64) 234 else 240;
-const SYS_TKILL: u32 = if (is_64) 200 else 238;
-const SYS_FUTEX: u32 = if (is_64) 202 else 240;
-const SYS_SET_TID_ADDRESS: u32 = if (is_64) 218 else 230;
-const SYS_SET_ROBUST_LIST: u32 = if (is_64) 273 else 311;
-const SYS_GET_ROBUST_LIST: u32 = if (is_64) 274 else 312;
-const SYS_GETEVENTFD: u32 = if (is_64) 280 else 0; // aarch64 doesn't have eventfd directly
-const SYS_CLOCK_GETTIME: u32 = if (is_64) 228 else 263;
-const SYS_UTIMENSAT: u32 = if (builtin.cpu.arch == .aarch64) 88 else if (is_64) 280 else 320;
-const SYS_PRLIMIT64: u32 = if (builtin.cpu.arch == .aarch64) 261 else if (is_64) 302 else 340;
-const SYS_RT_SIGSUSPEND: u32 = if (builtin.cpu.arch == .aarch64) 133 else if (is_64) 130 else 179;
-const SYS_CLOCK_GETRES: u32 = if (is_64) 229 else 264;
-const SYS_CLOCK_NANOSLEEP: u32 = if (is_64) 230 else 267;
-const SYS_EXIT_GROUP: u32 = if (is_64) 231 else 248;
-const SYS_EPOLL_WAIT: u32 = if (is_64) 232 else 252;
-const SYS_EPOLL_CTL: u32 = if (is_64) 233 else 251;
-const SYS_TGKILL2: u32 = if (is_64) 234 else 240;
-const SYS_OPENAT: u32 = if (is_64) 257 else 286;
-const SYS_MKDIRAT: u32 = if (is_64) 258 else 287;
-const SYS_NEWFSTATAT: u32 = if (is_64) 262 else 271;
-const SYS_UNLINKAT: u32 = if (is_64) 263 else 292;
-const SYS_RENAMEAT: u32 = if (is_64) 264 else 302;
-const SYS_READLINKAT: u32 = if (is_64) 265 else 296;
-const SYS_FCHMODAT: u32 = if (is_64) 268 else 299;
-const SYS_FCHOWNAT: u32 = @intFromEnum(std.os.linux.SYS.fchownat);
-const SYS_FACCESSAT: u32 = if (builtin.cpu.arch == .aarch64) 48 else 269;
-const SYS_FACCESSAT2: u32 = 439;
-const SYS_OPENAT2: u32 = if (is_64) 437 else 0; // arm64 may not have this
-const SYS_CLOSE_RANGE: u32 = if (is_64) 436 else 0;
-const SYS_PIDFD_GETFD: u32 = if (is_64) 438 else 438;
-const SYS_IO_URING_SETUP: u32 = 425;
-const SYS_IO_URING_ENTER: u32 = 426;
-const SYS_IO_URING_REGISTER: u32 = 427;
-const SYS_PROCESS_VM_READV: u32 = if (is_64) 310 else 270;
-const SYS_PROCESS_VM_WRITEV: u32 = if (is_64) 311 else 271;
-const SYS_PIPE2: u32 = if (is_64) 293 else 0;
-const SYS_DUP3: u32 = if (builtin.cpu.arch == .aarch64) 24 else 292;
-const SYS_EPOLL_CREATE1: u32 = if (is_64) 291 else 20;
-const SYS_ACCEPT4: u32 = if (is_64) 288 else 20;
-const SYS_EVENTFD2: u32 = if (is_64) 290 else 20;
-const SYS_GETDENTS64: u32 = if (is_64) 217 else 217;
-const SYS_PREAD64: u32 = if (is_64) 17 else 180;
-const SYS_PWRITE64: u32 = if (is_64) 18 else 181;
-const SYS_READV: u32 = if (is_64) 19 else 145;
-const SYS_WRITEV: u32 = if (is_64) 20 else 146;
-const SYS_PREADV: u32 = if (is_64) 295 else 265;
-const SYS_PWRITEV: u32 = if (is_64) 296 else 266;
-const SYS_DUP: u32 = if (is_64) 32 else 41;
-const SYS_MADVISE: u32 = if (is_64) 28 else 220;
-const SYS_MREMAP: u32 = if (is_64) 25 else 163;
-const SYS_MSYNC: u32 = if (is_64) 26 else 144;
-const SYS_MLOCK: u32 = if (is_64) 149 else 221;
-const SYS_MUNLOCK: u32 = if (is_64) 150 else 222;
-const SYS_MLOCKALL: u32 = if (is_64) 151 else 223;
-const SYS_MUNLOCKALL: u32 = if (is_64) 152 else 224;
-const SYS_MINCORE: u32 = if (is_64) 27 else 218;
-const SYS_MMAP2: u32 = if (is_64) 0 else 192; // aarch64 uses mmap directly
+const SYS_READ: u32 = sys("read");
+const SYS_WRITE: u32 = sys("write");
+const SYS_CLOSE: u32 = sys("close");
+const SYS_FSTAT: u32 = sys("fstat");
+const SYS_LSEEK: u32 = sys("lseek");
+const SYS_MMAP: u32 = sys("mmap");
+const SYS_MPROTECT: u32 = sys("mprotect");
+const SYS_MUNMAP: u32 = sys("munmap");
+const SYS_BRK: u32 = sys("brk");
+const SYS_IOCTL: u32 = sys("ioctl");
+const SYS_ACCESS: u32 = sysOrFallback("access", "faccessat");
+const SYS_PIPE: u32 = sysOrFallback("pipe", "pipe2");
+const SYS_DUP2: u32 = sysOrFallback("dup2", "dup3");
+const SYS_GETPID: u32 = sys("getpid");
+const SYS_SOCKET: u32 = sys("socket");
+const SYS_CONNECT: u32 = sys("connect");
+const SYS_ACCEPT: u32 = sys("accept");
+const SYS_SENDTO: u32 = sys("sendto");
+const SYS_RECVFROM: u32 = sys("recvfrom");
+const SYS_SENDMSG: u32 = sys("sendmsg");
+const SYS_RECVMSG: u32 = sys("recvmsg");
+const SYS_SENDMMSG: u32 = sys("sendmmsg");
+const SYS_RECVMMSG: u32 = sys("recvmmsg");
+const SYS_SHUTDOWN: u32 = sys("shutdown");
+const SYS_BIND: u32 = sys("bind");
+const SYS_LISTEN: u32 = sys("listen");
+const SYS_GETSOCKNAME: u32 = sys("getsockname");
+const SYS_GETPEERNAME: u32 = sys("getpeername");
+const SYS_SOCKETPAIR: u32 = sys("socketpair");
+const SYS_SETSOCKOPT: u32 = sys("setsockopt");
+const SYS_GETSOCKOPT: u32 = sys("getsockopt");
+const SYS_CLONE: u32 = sys("clone");
+const SYS_CLONE3: u32 = sys("clone3");
+const SYS_EXIT: u32 = sys("exit");
+const SYS_UNAME: u32 = sys("uname");
+const SYS_FCNTL: u32 = sys("fcntl");
+const SYS_FLOCK: u32 = sys("flock");
+const SYS_FSYNC: u32 = sys("fsync");
+const SYS_FDATASYNC: u32 = sys("fdatasync");
+const SYS_FTRUNCATE: u32 = sys("ftruncate");
+const SYS_GETCWD: u32 = sys("getcwd");
+const SYS_CHDIR: u32 = sys("chdir");
+const SYS_RENAME: u32 = sysOrFallback("rename", "renameat");
+const SYS_MKDIR: u32 = sysOrFallback("mkdir", "mkdirat");
+const SYS_RMDIR: u32 = sysOrFallback("rmdir", "unlinkat");
+const SYS_UNLINK: u32 = sysOrFallback("unlink", "unlinkat");
+const SYS_READLINK: u32 = sysOrFallback("readlink", "readlinkat");
+const SYS_CHMOD: u32 = sysOrFallback("chmod", "fchmodat");
+const SYS_FCHMOD: u32 = sys("fchmod");
+const SYS_FCHOWN: u32 = sys("fchown");
+const SYS_UMASK: u32 = sys("umask");
+const SYS_GETTIMEOFDAY: u32 = sys("gettimeofday");
+const SYS_GETUID: u32 = sys("getuid");
+const SYS_GETGID: u32 = sys("getgid");
+const SYS_GETEUID: u32 = sys("geteuid");
+const SYS_GETEGID: u32 = sys("getegid");
+const SYS_GETRESUID: u32 = sys("getresuid");
+const SYS_GETRESGID: u32 = sys("getresgid");
+const SYS_GETPPID: u32 = sys("getppid");
+const SYS_GETTID: u32 = sys("gettid");
+const SYS_TGKILL: u32 = sys("tgkill");
+const SYS_TKILL: u32 = sys("tkill");
+const SYS_FUTEX: u32 = sys("futex");
+const SYS_SET_TID_ADDRESS: u32 = sys("set_tid_address");
+const SYS_SET_ROBUST_LIST: u32 = sys("set_robust_list");
+const SYS_GET_ROBUST_LIST: u32 = sys("get_robust_list");
+const SYS_CLOCK_GETTIME: u32 = sys("clock_gettime");
+const SYS_UTIMENSAT: u32 = sys("utimensat");
+const SYS_PRLIMIT64: u32 = sys("prlimit64");
+const SYS_RT_SIGSUSPEND: u32 = sys("rt_sigsuspend");
+const SYS_CLOCK_NANOSLEEP: u32 = sys("clock_nanosleep");
+const SYS_EXIT_GROUP: u32 = sys("exit_group");
+const SYS_EPOLL_WAIT: u32 = sysOrFallback("epoll_wait", "epoll_pwait");
+const SYS_EPOLL_CTL: u32 = sys("epoll_ctl");
+const SYS_OPENAT: u32 = sys("openat");
+const SYS_MKDIRAT: u32 = sys("mkdirat");
+const SYS_NEWFSTATAT: u32 = sys("fstatat64");
+const SYS_UNLINKAT: u32 = sys("unlinkat");
+const SYS_RENAMEAT: u32 = sys("renameat");
+const SYS_READLINKAT: u32 = sys("readlinkat");
+const SYS_FCHMODAT: u32 = sys("fchmodat");
+const SYS_FCHOWNAT: u32 = sys("fchownat");
+const SYS_FACCESSAT: u32 = sys("faccessat");
+const SYS_FACCESSAT2: u32 = sys("faccessat2");
+const SYS_CLOSE_RANGE: u32 = sys("close_range");
+const SYS_PIDFD_GETFD: u32 = sys("pidfd_getfd");
+const SYS_IO_URING_SETUP: u32 = sys("io_uring_setup");
+const SYS_IO_URING_ENTER: u32 = sys("io_uring_enter");
+const SYS_IO_URING_REGISTER: u32 = sys("io_uring_register");
+const SYS_PROCESS_VM_READV: u32 = sys("process_vm_readv");
+const SYS_PROCESS_VM_WRITEV: u32 = sys("process_vm_writev");
+const SYS_PIPE2: u32 = sys("pipe2");
+const SYS_DUP3: u32 = sys("dup3");
+const SYS_EPOLL_CREATE1: u32 = sys("epoll_create1");
+const SYS_ACCEPT4: u32 = sys("accept4");
+const SYS_EVENTFD2: u32 = sys("eventfd2");
+const SYS_GETDENTS64: u32 = sys("getdents64");
+const SYS_PREAD64: u32 = sys("pread64");
+const SYS_PWRITE64: u32 = sys("pwrite64");
+const SYS_READV: u32 = sys("readv");
+const SYS_WRITEV: u32 = sys("writev");
+const SYS_PREADV: u32 = sys("preadv");
+const SYS_PWRITEV: u32 = sys("pwritev");
+const SYS_DUP: u32 = sys("dup");
+const SYS_MADVISE: u32 = sys("madvise");
+const SYS_MREMAP: u32 = sys("mremap");
+const SYS_MSYNC: u32 = sys("msync");
+const SYS_MLOCK: u32 = sys("mlock");
+const SYS_MUNLOCK: u32 = sys("munlock");
 
 // --- Signals ---
-const SYS_RT_SIGRETURN: u32 = if (is_64) 15 else 139;
-const SYS_RT_SIGACTION: u32 = if (is_64) 13 else 134;
-const SYS_RT_SIGPROCMASK: u32 = if (is_64) 14 else 126;
-const SYS_RT_SIGPENDING: u32 = if (is_64) 127 else 127;
-const SYS_RT_SIGTIMEDWAIT: u32 = if (is_64) 220 else 177;
-const SYS_SIGALTSTACK: u32 = if (is_64) 131 else 185;
+const SYS_RT_SIGRETURN: u32 = sys("rt_sigreturn");
+const SYS_RT_SIGACTION: u32 = sys("rt_sigaction");
+const SYS_RT_SIGPROCMASK: u32 = sys("rt_sigprocmask");
+const SYS_SIGALTSTACK: u32 = sys("sigaltstack");
 
 // --- Process ---
-const SYS_SETRLIMIT: u32 = if (builtin.cpu.arch == .aarch64) 164 else 160;
-const SYS_GETRLIMIT: u32 = if (builtin.cpu.arch == .aarch64) 163 else 97;
-const SYS_GETRUSAGE: u32 = if (builtin.cpu.arch == .aarch64) 165 else 165;
-const SYS_PRCTL: u32 = if (builtin.cpu.arch == .aarch64) 167 else 157;
-const SYS_SET_MEMPOLICY: u32 = if (is_64) 236 else 260;
-const SYS_ARCH_PRCTL: u32 = if (builtin.cpu.arch == .x86_64) 158 else 0; // x86_64 only
+const SYS_GETRUSAGE: u32 = sys("getrusage");
+const SYS_PRCTL: u32 = sys("prctl");
+const SYS_ARCH_PRCTL: u32 = sysOrFallback("arch_prctl", "prctl");
 
 // --- Misc ---
-const SYS_GETRANDOM: u32 = if (is_64) 318 else 278;
-const SYS_SCHED_YIELD: u32 = if (is_64) 24 else 158;
-const SYS_SCHED_SETATTR: u32 = if (is_64) 314 else 380;
-const SYS_SCHED_GETATTR: u32 = if (is_64) 315 else 381;
-const SYS_SCHED_SETAFFINITY: u32 = if (is_64) 203 else 241;
-const SYS_SCHED_GETAFFINITY: u32 = if (is_64) 204 else 242;
-const SYS_SCHED_SETPARAM: u32 = if (builtin.cpu.arch == .aarch64) 118 else 142;
-const SYS_SCHED_GETPARAM: u32 = if (builtin.cpu.arch == .aarch64) 121 else 143;
-const SYS_SCHED_SETSCHEDULER: u32 = if (builtin.cpu.arch == .aarch64) 119 else 144;
-const SYS_SCHED_GETSCHEDULER: u32 = if (builtin.cpu.arch == .aarch64) 120 else 145;
-const SYS_SCHED_GET_PRIORITY_MAX: u32 = if (builtin.cpu.arch == .aarch64) 125 else 146;
-const SYS_SCHED_GET_PRIORITY_MIN: u32 = if (builtin.cpu.arch == .aarch64) 126 else 147;
-const SYS_SETPRIORITY: u32 = if (builtin.cpu.arch == .aarch64) 140 else 141;
-const SYS_GETPRIORITY: u32 = if (builtin.cpu.arch == .aarch64) 141 else 140;
-const SYS_SYSINFO: u32 = if (builtin.cpu.arch == .aarch64) 179 else 99;
-const SYS_RESTART_SYSCALL: u32 = if (is_64) 219 else 0;
-const SYS_RSEQ: u32 = if (is_64) 334 else 293;
+const SYS_GETRANDOM: u32 = sys("getrandom");
+const SYS_SCHED_YIELD: u32 = sys("sched_yield");
+const SYS_SCHED_SETATTR: u32 = sys("sched_setattr");
+const SYS_SCHED_GETATTR: u32 = sys("sched_getattr");
+const SYS_SCHED_SETAFFINITY: u32 = sys("sched_setaffinity");
+const SYS_SCHED_GETAFFINITY: u32 = sys("sched_getaffinity");
+const SYS_SCHED_SETPARAM: u32 = sys("sched_setparam");
+const SYS_SCHED_GETPARAM: u32 = sys("sched_getparam");
+const SYS_SCHED_SETSCHEDULER: u32 = sys("sched_setscheduler");
+const SYS_SCHED_GETSCHEDULER: u32 = sys("sched_getscheduler");
+const SYS_SCHED_GET_PRIORITY_MAX: u32 = sys("sched_get_priority_max");
+const SYS_SCHED_GET_PRIORITY_MIN: u32 = sys("sched_get_priority_min");
+const SYS_SETPRIORITY: u32 = sys("setpriority");
+const SYS_GETPRIORITY: u32 = sys("getpriority");
+const SYS_SYSINFO: u32 = sys("sysinfo");
+const SYS_RESTART_SYSCALL: u32 = sys("restart_syscall");
+const SYS_RSEQ: u32 = sys("rseq");
 
 // --- MPK (Memory Protection Keys) ---
-const SYS_PKEY_ALLOC: u32 = if (is_64) 330 else 0;
-const SYS_PKEY_FREE: u32 = if (is_64) 331 else 0;
-const SYS_PKEY_MPROTECT: u32 = if (is_64) 329 else 0;
+const SYS_PKEY_ALLOC: u32 = sys("pkey_alloc");
+const SYS_PKEY_FREE: u32 = sys("pkey_free");
+const SYS_PKEY_MPROTECT: u32 = sys("pkey_mprotect");
 
 // --- Stat variants ---
-const SYS_STAT: u32 = if (is_64) 4 else 189;
-const SYS_LSTAT: u32 = if (is_64) 6 else 190;
-const SYS_STATFS: u32 = if (builtin.cpu.arch == .aarch64) 43 else 137;
-const SYS_FSTATFS: u32 = if (builtin.cpu.arch == .aarch64) 44 else 138;
+const SYS_STAT: u32 = sysOrFallback("stat", "fstatat64");
+const SYS_LSTAT: u32 = sysOrFallback("lstat", "fstatat64");
+const SYS_STATFS: u32 = sys("statfs");
+const SYS_FSTATFS: u32 = sys("fstatfs");
 
 // --- Event loop & Extended I/O ---
-// aarch64 has no poll(2); syscall 73 there is ppoll(2), so SYS_POLL aliases it.
-// buildFilterWithAction() de-duplicates the final list so this does not emit
-// a redundant BPF rule on aarch64.
-const SYS_POLL: u32 = if (builtin.cpu.arch == .aarch64) 73 else 7;
-const SYS_PPOLL: u32 = if (builtin.cpu.arch == .aarch64) 73 else 271;
-const SYS_MEMFD_CREATE: u32 = if (builtin.cpu.arch == .aarch64) 279 else 319;
-const SYS_STATX: u32 = if (builtin.cpu.arch == .aarch64) 291 else 332;
-const SYS_FALLOCATE: u32 = if (builtin.cpu.arch == .aarch64) 47 else 285;
-const SYS_RENAMEAT2: u32 = if (builtin.cpu.arch == .aarch64) 276 else 316;
-const SYS_LANDLOCK_CREATE_RULESET: u32 = 444;
-const SYS_LANDLOCK_ADD_RULE: u32 = 445;
-const SYS_LANDLOCK_RESTRICT_SELF: u32 = 446;
-const SYS_INOTIFY_INIT1: u32 = if (builtin.cpu.arch == .aarch64) 26 else 294;
-const SYS_INOTIFY_ADD_WATCH: u32 = if (builtin.cpu.arch == .aarch64) 27 else 254;
-const SYS_INOTIFY_RM_WATCH: u32 = if (builtin.cpu.arch == .aarch64) 28 else 255;
-const SYS_TIMERFD_CREATE: u32 = if (builtin.cpu.arch == .aarch64) 85 else 283;
-const SYS_TIMERFD_SETTIME: u32 = if (builtin.cpu.arch == .aarch64) 86 else 286;
-const SYS_TIMERFD_GETTIME: u32 = if (builtin.cpu.arch == .aarch64) 87 else 287;
-const SYS_SIGNALFD4: u32 = if (builtin.cpu.arch == .aarch64) 74 else 289;
+// aarch64 has no poll(2); SYS_POLL aliases ppoll(2) via sysOrFallback.
+// buildFilterWithAction() de-duplicates the final list so aliased fallbacks
+// never emit redundant BPF rules on aarch64.
+const SYS_POLL: u32 = sysOrFallback("poll", "ppoll");
+const SYS_PPOLL: u32 = sys("ppoll");
+const SYS_MEMFD_CREATE: u32 = sys("memfd_create");
+const SYS_STATX: u32 = sys("statx");
+const SYS_FALLOCATE: u32 = sys("fallocate");
+const SYS_RENAMEAT2: u32 = sys("renameat2");
+const SYS_LANDLOCK_CREATE_RULESET: u32 = sys("landlock_create_ruleset");
+const SYS_LANDLOCK_ADD_RULE: u32 = sys("landlock_add_rule");
+const SYS_LANDLOCK_RESTRICT_SELF: u32 = sys("landlock_restrict_self");
+const SYS_INOTIFY_INIT1: u32 = sys("inotify_init1");
+const SYS_INOTIFY_ADD_WATCH: u32 = sys("inotify_add_watch");
+const SYS_INOTIFY_RM_WATCH: u32 = sys("inotify_rm_watch");
+const SYS_TIMERFD_CREATE: u32 = sys("timerfd_create");
+const SYS_TIMERFD_SETTIME: u32 = sys("timerfd_settime");
+const SYS_TIMERFD_GETTIME: u32 = sys("timerfd_gettime");
+const SYS_SIGNALFD4: u32 = sys("signalfd4");
 
 // ============================================================================
 // BPF instruction helpers
@@ -468,32 +444,33 @@ const network_process_filter = buildFilter(&[_]u32{
 /// GPUProcess: minimal — memory + IPC only (closest to original jit_allowed)
 const gpu_process_filter = buildFilter(&[_]u32{
     // Memory management
-    SYS_MMAP,         SYS_MUNMAP,                  SYS_MPROTECT,          SYS_BRK,                    SYS_MADVISE,   SYS_MEMFD_CREATE,
+    SYS_MMAP,      SYS_MUNMAP,       SYS_MPROTECT,     SYS_BRK,                     SYS_MADVISE,           SYS_MEMFD_CREATE,
 
-    // Basic I/O (for /dev/dri access + OOL memfd sizing)
-    SYS_READ,         SYS_WRITE,                   SYS_CLOSE,             SYS_OPENAT,                 SYS_FSTAT,     SYS_FTRUNCATE,
-    SYS_IOCTL,
+    // Basic I/O (for /dev/dri access + OOL memfd send/recv)
+    SYS_READ,      SYS_WRITE,        SYS_CLOSE,        SYS_OPENAT,                  SYS_FSTAT,             SYS_FTRUNCATE,
+    SYS_PWRITE64,  SYS_LSEEK,        SYS_IOCTL,
 
     // IPC / event loop (+ SCM_RIGHTS FD passing for OOL memfd spillover)
-           SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,             SYS_PIPE2,     SYS_FCNTL,
-    SYS_POLL,         SYS_PPOLL,                   SYS_EVENTFD2,          SYS_SOCKETPAIR,             SYS_SENDMSG,   SYS_RECVMSG,
+           SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,
+    SYS_PIPE2,     SYS_FCNTL,        SYS_POLL,         SYS_PPOLL,                   SYS_EVENTFD2,          SYS_SOCKETPAIR,
+    SYS_SENDMSG,   SYS_RECVMSG,
 
     // Thread management
-    SYS_CLONE,        SYS_CLONE3,                  SYS_SET_TID_ADDRESS,   SYS_FUTEX,                  SYS_GETTID,
+         SYS_CLONE,        SYS_CLONE3,                  SYS_SET_TID_ADDRESS,   SYS_FUTEX,
+    SYS_GETTID,
 
     // Signals
-       SYS_RT_SIGRETURN,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,          SYS_SIGALTSTACK,
+       SYS_RT_SIGRETURN, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,          SYS_SIGALTSTACK,
 
     // Time
           SYS_CLOCK_GETTIME,
 
     // Process
-             SYS_GETPID,    SYS_EXIT_GROUP,
-    SYS_PRCTL,        SYS_ARCH_PRCTL,              SYS_GETCWD,            SYS_CHDIR,                  SYS_GETRUSAGE, SYS_PRLIMIT64,
+    SYS_GETPID,    SYS_EXIT_GROUP,   SYS_PRCTL,        SYS_ARCH_PRCTL,              SYS_GETCWD,            SYS_CHDIR,
+    SYS_GETRUSAGE, SYS_PRLIMIT64,
 
     // Misc
-    SYS_GETRANDOM,
+       SYS_GETRANDOM,
 
     // Landlock
        SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_RESTRICT_SELF,
@@ -557,14 +534,14 @@ const network_process_debug_filter = buildFilterWithAction(&[_]u32{
 }, SECCOMP_RET_LOG);
 
 const gpu_process_debug_filter = buildFilterWithAction(&[_]u32{
-    SYS_MMAP,         SYS_MUNMAP,                  SYS_MPROTECT,          SYS_BRK,                    SYS_MADVISE,   SYS_MEMFD_CREATE,
-    SYS_READ,         SYS_WRITE,                   SYS_CLOSE,             SYS_OPENAT,                 SYS_FSTAT,     SYS_FTRUNCATE,
-    SYS_IOCTL,        SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,             SYS_PIPE2,     SYS_FCNTL,
-    SYS_POLL,         SYS_PPOLL,                   SYS_EVENTFD2,          SYS_SOCKETPAIR,             SYS_SENDMSG,   SYS_RECVMSG,
-    SYS_CLONE,        SYS_CLONE3,                  SYS_SET_TID_ADDRESS,   SYS_FUTEX,                  SYS_GETTID,    SYS_RT_SIGRETURN,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,          SYS_SIGALTSTACK,       SYS_CLOCK_GETTIME,          SYS_GETPID,    SYS_EXIT_GROUP,
-    SYS_PRCTL,        SYS_ARCH_PRCTL,              SYS_GETCWD,            SYS_CHDIR,                  SYS_GETRUSAGE, SYS_PRLIMIT64,
-    SYS_GETRANDOM,    SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_RESTRICT_SELF,
+    SYS_MMAP,      SYS_MUNMAP,       SYS_MPROTECT,     SYS_BRK,                     SYS_MADVISE,           SYS_MEMFD_CREATE,
+    SYS_READ,      SYS_WRITE,        SYS_CLOSE,        SYS_OPENAT,                  SYS_FSTAT,             SYS_FTRUNCATE,
+    SYS_PWRITE64,  SYS_LSEEK,        SYS_IOCTL,        SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,
+    SYS_PIPE2,     SYS_FCNTL,        SYS_POLL,         SYS_PPOLL,                   SYS_EVENTFD2,          SYS_SOCKETPAIR,
+    SYS_SENDMSG,   SYS_RECVMSG,      SYS_CLONE,        SYS_CLONE3,                  SYS_SET_TID_ADDRESS,   SYS_FUTEX,
+    SYS_GETTID,    SYS_RT_SIGRETURN, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,          SYS_SIGALTSTACK,       SYS_CLOCK_GETTIME,
+    SYS_GETPID,    SYS_EXIT_GROUP,   SYS_PRCTL,        SYS_ARCH_PRCTL,              SYS_GETCWD,            SYS_CHDIR,
+    SYS_GETRUSAGE, SYS_PRLIMIT64,    SYS_GETRANDOM,    SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_RESTRICT_SELF,
 }, SECCOMP_RET_LOG);
 
 // ============================================================================
@@ -651,6 +628,13 @@ test "seccomp syscall constants — x86_64 values" {
     try std.testing.expectEqual(@as(u32, 436), SYS_CLOSE_RANGE);
     try std.testing.expectEqual(@as(u32, 93), SYS_FCHOWN);
     try std.testing.expectEqual(@as(u32, 260), SYS_FCHOWNAT);
+    try std.testing.expectEqual(@as(u32, 46), SYS_SENDMSG);
+    try std.testing.expectEqual(@as(u32, 47), SYS_RECVMSG);
+    try std.testing.expectEqual(@as(u32, 53), SYS_SOCKETPAIR);
+    try std.testing.expectEqual(@as(u32, 77), SYS_FTRUNCATE);
+    try std.testing.expectEqual(@as(u32, 290), SYS_EVENTFD2);
+    try std.testing.expectEqual(@as(u32, 18), SYS_PWRITE64);
+    try std.testing.expectEqual(@as(u32, 8), SYS_LSEEK);
 }
 
 test "seccomp syscall constants — aarch64 values" {
@@ -663,6 +647,13 @@ test "seccomp syscall constants — aarch64 values" {
     try std.testing.expectEqual(@as(u32, 436), SYS_CLOSE_RANGE);
     try std.testing.expectEqual(@as(u32, 55), SYS_FCHOWN);
     try std.testing.expectEqual(@as(u32, 54), SYS_FCHOWNAT);
+    try std.testing.expectEqual(@as(u32, 211), SYS_SENDMSG);
+    try std.testing.expectEqual(@as(u32, 212), SYS_RECVMSG);
+    try std.testing.expectEqual(@as(u32, 199), SYS_SOCKETPAIR);
+    try std.testing.expectEqual(@as(u32, 46), SYS_FTRUNCATE);
+    try std.testing.expectEqual(@as(u32, 19), SYS_EVENTFD2);
+    try std.testing.expectEqual(@as(u32, 68), SYS_PWRITE64);
+    try std.testing.expectEqual(@as(u32, 62), SYS_LSEEK);
 }
 
 test "seccomp network filter — contains pidfd_getfd" {
@@ -800,10 +791,14 @@ test "seccomp gpu filter — contains OOL and SCM_RIGHTS syscalls" {
     try std.testing.expect(scanBpfForSyscall(&gpu_process_filter, SYS_RECVMSG));
     try std.testing.expect(scanBpfForSyscall(&gpu_process_filter, SYS_SOCKETPAIR));
     try std.testing.expect(scanBpfForSyscall(&gpu_process_filter, SYS_FTRUNCATE));
+    try std.testing.expect(scanBpfForSyscall(&gpu_process_filter, SYS_PWRITE64));
+    try std.testing.expect(scanBpfForSyscall(&gpu_process_filter, SYS_LSEEK));
     try std.testing.expect(scanBpfForSyscall(&gpu_process_debug_filter, SYS_SENDMSG));
     try std.testing.expect(scanBpfForSyscall(&gpu_process_debug_filter, SYS_RECVMSG));
     try std.testing.expect(scanBpfForSyscall(&gpu_process_debug_filter, SYS_SOCKETPAIR));
     try std.testing.expect(scanBpfForSyscall(&gpu_process_debug_filter, SYS_FTRUNCATE));
+    try std.testing.expect(scanBpfForSyscall(&gpu_process_debug_filter, SYS_PWRITE64));
+    try std.testing.expect(scanBpfForSyscall(&gpu_process_debug_filter, SYS_LSEEK));
 }
 
 test "seccomp gpu filter — MUST NOT contain Hajr IPC syscalls" {
