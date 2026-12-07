@@ -820,40 +820,40 @@ test "seccomp gpu filter — MUST NOT contain thread mgmt beyond clone/futex" {
     try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, SYS_SET_ROBUST_LIST));
 }
 
-test "seccomp ALL filters — MUST NOT contain ptrace (101)" {
-    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, 101));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, 101));
-    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, 101));
+test "seccomp ALL filters — MUST NOT contain ptrace" {
+    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, sys("ptrace")));
+    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, sys("ptrace")));
+    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, sys("ptrace")));
 }
 
-test "seccomp ALL filters — MUST NOT contain mount (166)" {
-    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, 166));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, 166));
-    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, 166));
+test "seccomp ALL filters — MUST NOT contain mount" {
+    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, sys("mount")));
+    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, sys("mount")));
+    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, sys("mount")));
 }
 
-test "seccomp ALL filters — MUST NOT contain reboot (169)" {
-    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, 169));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, 169));
-    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, 169));
+test "seccomp ALL filters — MUST NOT contain reboot" {
+    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, sys("reboot")));
+    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, sys("reboot")));
+    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, sys("reboot")));
 }
 
-test "seccomp ALL filters — MUST NOT contain init_module (175)" {
-    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, 175));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, 175));
-    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, 175));
+test "seccomp ALL filters — MUST NOT contain init_module" {
+    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, sys("init_module")));
+    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, sys("init_module")));
+    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, sys("init_module")));
 }
 
-test "seccomp ALL filters — MUST NOT contain unshare (272)" {
-    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, 272));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, 272));
-    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, 272));
+test "seccomp ALL filters — MUST NOT contain unshare" {
+    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, sys("unshare")));
+    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, sys("unshare")));
+    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, sys("unshare")));
 }
 
-test "seccomp ALL filters — MUST NOT contain setns (308)" {
-    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, 308));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, 308));
-    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, 308));
+test "seccomp ALL filters — MUST NOT contain setns" {
+    try std.testing.expect(!scanBpfForSyscall(&web_process_filter, sys("setns")));
+    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, sys("setns")));
+    try std.testing.expect(!scanBpfForSyscall(&gpu_process_filter, sys("setns")));
 }
 
 test "seccomp network filter — MUST contain all core syscalls" {
