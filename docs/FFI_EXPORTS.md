@@ -123,7 +123,7 @@ void hajr_ring_free(HajrRing* ring);
 // Write data to ring. Returns: 1 = ok, 0 = full, -1 = null, -2 = poisoned
 int hajr_ring_write(HajrRing* ring, const unsigned char* data, unsigned long length);
 
-// Read data from ring. Returns: 1 = ok, 0 = empty, -1 = null, -2 = poisoned
+// Read data from ring. Returns: 1 = ok (with *bytes_read = 0 when empty), -1 = null, -2 = poisoned
 int hajr_ring_read(HajrRing* ring, unsigned char* buf, unsigned long length, unsigned long* bytes_read);
 
 // Signal/wake the ring (via eventfd or futex).
@@ -265,8 +265,8 @@ unsigned int hajr_ipc_message_checksum(
     const unsigned char* payload, unsigned long payload_len
 );
 
-// Verify IPC message checksum. Returns: 1 = match, 0 = mismatch
-int hajr_ipc_verify_checksum(
+// Verify IPC message checksum. Returns: true = match, false = mismatch
+bool hajr_ipc_verify_checksum(
     const unsigned char* header, unsigned long header_len,
     const unsigned char* payload, unsigned long payload_len,
     unsigned int expected_checksum

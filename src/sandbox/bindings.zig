@@ -133,7 +133,6 @@ fn windowsHandleFromSignalFd(fd: i32) ?*anyopaque {
     return @ptrFromInt(extended);
 }
 
-
 fn createDarwinSelfSignalingSocket() i32 {
     if (comptime builtin.os.tag != .macos) return -1;
     const AF_UNIX: c_int = 1;
@@ -281,16 +280,16 @@ export fn __zawra_ring_read(out_ext_buf: *JSCExternalBuffer) callconv(.c) i32 {
 
     const available = write_idx - read_idx;
     const read_pos = read_idx & (config.inbound_size - 1);
-    
+
     // Strict length boundary: Limit to contiguous memory chunk to ensure safe zero-copy mapping
     const contiguous_len = @min(available, config.inbound_size - read_pos);
 
     // Pass the memory-mapped ring pointer directly to the JS engine.
     const raw_ptr: [*]u8 = @ptrFromInt(@intFromPtr(config.inbound_base) + read_pos);
-    
+
     out_ext_buf.data = raw_ptr;
     out_ext_buf.length = contiguous_len;
-    out_ext_buf.free_func = null; 
+    out_ext_buf.free_func = null;
     out_ext_buf.user_data = @ptrCast(@constCast(config));
 
     trace.recordFfi(.ffi_ring_read, contiguous_len, meta.sequence.load(.acquire), 0, 0);
@@ -298,7 +297,7 @@ export fn __zawra_ring_read(out_ext_buf: *JSCExternalBuffer) callconv(.c) i32 {
     return 1; // Success
 }
 
-/// JavaScriptCore calls this after finished processing the external buffer 
+/// JavaScriptCore calls this after finished processing the external buffer
 export fn __zawra_ring_commit_read(bytes_consumed: u64) callconv(.c) void {
     const config = g_ffi_config orelse return;
     const meta = config.inbound_meta;
@@ -319,6 +318,8 @@ pub const C_HardenedRingBuffer = extern struct {
     key_val: u32,
     tier_val: u8,
     signal_fd: i32,
+    owns_mapping: bool = false,
+    mapped_len: usize = 0,
 };
 
 export fn hajr_ring_init(
@@ -335,7 +336,7 @@ export fn hajr_ring_init(
 
     const allocator = std.heap.c_allocator;
     const c_ring = allocator.create(C_HardenedRingBuffer) catch return null;
-    
+
     const metadata = @as(*RingMetadata, @ptrCast(@alignCast(buffer)));
     metadata.write_index.store(0, .release);
     metadata.read_index.store(0, .release);
@@ -406,7 +407,6 @@ export fn hajr_ring_map_with_signal(
     return c_ring;
 }
 
-
 export fn hajr_ring_free(c_ring: ?*C_HardenedRingBuffer) callconv(.c) void {
     if (c_ring) |r| {
         if (r.signal_fd != -1) {
@@ -414,6 +414,14 @@ export fn hajr_ring_free(c_ring: ?*C_HardenedRingBuffer) callconv(.c) void {
                 _ = std.posix.system.close(r.signal_fd);
             } else {
                 _ = CloseHandle(windowsHandleFromSignalFd(r.signal_fd));
+            }
+        }
+        if (r.owns_mapping and r.mapped_len > 0) {
+            if (comptime builtin.os.tag == .windows) {
+                _ = win32.UnmapViewOfFile(@ptrCast(r.memory_ptr));
+            } else {
+                const aligned_ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(r.memory_ptr);
+                std.posix.munmap(aligned_ptr[0..r.mapped_len]);
             }
         }
         std.heap.c_allocator.destroy(r);
@@ -445,7 +453,7 @@ export fn hajr_ring_write(
     const first_len = @min(length, ring.size - write_pos);
     const second_len = if (first_len < length) length - first_len else 0;
 
-    @memcpy(ring.data_ptr[write_pos..write_pos + first_len], data[0..first_len]);
+    @memcpy(ring.data_ptr[write_pos .. write_pos + first_len], data[0..first_len]);
 
     if (first_len < length) {
         @memcpy(ring.data_ptr[0..second_len], data[first_len..length]);
@@ -482,10 +490,10 @@ export fn hajr_ring_read(
     const to_read = @min(@as(usize, @intCast(avail)), length);
     const read_pos = read_idx & (ring.size - 1);
     const first_len = @min(to_read, ring.size - read_pos);
-    @memcpy(buf[0..first_len], ring.data_ptr[read_pos..read_pos + first_len]);
+    @memcpy(buf[0..first_len], ring.data_ptr[read_pos .. read_pos + first_len]);
 
     if (first_len < to_read) {
-        @memcpy(buf[first_len..to_read], ring.data_ptr[0..to_read - first_len]);
+        @memcpy(buf[first_len..to_read], ring.data_ptr[0 .. to_read - first_len]);
     }
 
     meta.read_index.store(read_idx +% to_read, .release);
@@ -538,9 +546,26 @@ export fn hajr_ring_wait(c_ring: ?*C_HardenedRingBuffer) callconv(.c) i32 {
     const ring = c_ring orelse return -1;
     if (ring.signal_fd != -1) {
         if (comptime builtin.os.tag == .linux) {
-            var val: u64 = 0;
-            _ = std.os.linux.syscall3(.read, @as(usize, @intCast(ring.signal_fd)), @intFromPtr(&val), 8);
-            return 1;
+            var pfd = [1]std.posix.pollfd{.{
+                .fd = ring.signal_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            while (true) {
+                const prc = std.os.linux.poll(&pfd, 1, -1);
+                const perr = std.os.linux.errno(prc);
+                if (perr == .INTR) continue;
+                if (perr != .SUCCESS) return -1;
+                if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+                    return -1;
+                }
+                var val: u64 = 0;
+                const rrc = std.os.linux.syscall3(.read, @as(usize, @intCast(ring.signal_fd)), @intFromPtr(&val), 8);
+                const rerr = std.os.linux.errno(rrc);
+                if (rerr == .AGAIN or rerr == .INTR) continue;
+                if (rerr != .SUCCESS) return -1;
+                return 1;
+            }
         } else if (comptime builtin.os.tag == .macos) {
             var val: u8 = 0;
             const rc = std.posix.system.read(ring.signal_fd, @ptrCast(&val), 1);
@@ -567,7 +592,6 @@ export fn hajr_ring_get_signal_fd(c_ring: ?*C_HardenedRingBuffer) callconv(.c) i
     return ring.signal_fd;
 }
 
-
 var g_other_pidfd: i32 = -1;
 
 export fn hajr_ipc_set_other_pidfd(pidfd: i32) callconv(.c) void {
@@ -578,7 +602,7 @@ export fn hajr_ipc_set_other_pidfd(pidfd: i32) callconv(.c) void {
 /// In the pure ring model, we just return the FD number as a handle.
 export fn hajr_ipc_send_fd(c_ring: ?*C_HardenedRingBuffer, fd: i32) callconv(.c) i32 {
     _ = c_ring;
-    return fd; 
+    return fd;
 }
 
 /// Receive a file descriptor from the IPC ring.
@@ -595,12 +619,10 @@ export fn hajr_ipc_recv_fd(c_ring: ?*C_HardenedRingBuffer, handle: i32) callconv
             return @intCast(res);
         }
     } else if (comptime builtin.os.tag == .macos) {
-        return handle; 
+        return handle;
     }
     return -1;
 }
-
-
 
 /// Universal Monotonic Clock Bridge
 /// CRITICAL: OS-agnostic time-keeping for WebKit/WTF.
@@ -655,7 +677,7 @@ export fn hajr_thread_set_priority(handle: usize, priority: u8) callconv(.c) i32
         else if (priority < 128)
             @as(i32, -1) // THREAD_PRIORITY_BELOW_NORMAL
         else if (priority < 192)
-            @as(i32, 0)  // THREAD_PRIORITY_NORMAL
+            @as(i32, 0) // THREAD_PRIORITY_NORMAL
         else
             @as(i32, 1); // THREAD_PRIORITY_ABOVE_NORMAL
         if (SetThreadPriority(@ptrFromInt(handle), win_prio) == 0) {
@@ -861,7 +883,7 @@ export fn __hajr_map_anonymous_ring_ex(id: u64, signal_fd: i32) callconv(.c) ?*a
         ) catch return null;
         mmap_ptr = mmap_slice.ptr;
     }
-    
+
     const ring_size = buffer_len - sandbox.RingConfig.METADATA_SIZE;
 
     // Validate ring_size is power-of-two (required for bitwise AND modulo)
@@ -898,7 +920,7 @@ export fn __hajr_map_anonymous_ring_ex(id: u64, signal_fd: i32) callconv(.c) ?*a
             }
         }
     }
-    
+
     const c_ring = hajr_ring_map_with_signal(
         mmap_ptr,
         buffer_len,
@@ -906,8 +928,24 @@ export fn __hajr_map_anonymous_ring_ex(id: u64, signal_fd: i32) callconv(.c) ?*a
         0,
         0,
         actual_signal_fd,
-    );
-    
+    ) orelse {
+        if (actual_signal_fd != -1 and signal_fd == -1) {
+            if (comptime builtin.os.tag != .windows) {
+                _ = std.posix.system.close(actual_signal_fd);
+            } else {
+                _ = CloseHandle(windowsHandleFromSignalFd(actual_signal_fd));
+            }
+        }
+        if (comptime builtin.os.tag == .windows) {
+            _ = win32.UnmapViewOfFile(@ptrCast(mmap_ptr));
+        } else {
+            std.posix.munmap(@alignCast(mmap_ptr[0..buffer_len]));
+        }
+        return null;
+    };
+    c_ring.owns_mapping = true;
+    c_ring.mapped_len = buffer_len;
+
     return @ptrCast(c_ring);
 }
 
@@ -930,9 +968,24 @@ export fn Zawra_File_Stat(path: [*:0]const u8, info: *hw.os.FileInfo) callconv(.
 export fn Zawra_File_StatFD(handle: hw.os.OsHandle, info: *hw.os.FileInfo) callconv(.c) i32 {
     if (comptime builtin.os.tag == .linux) {
         const Stat = extern struct {
-            dev: u64, ino: u64, nlink: u64, mode: u32, uid: u32, gid: u32, __pad0: u32,
-            rdev: u64, size: i64, blksize: i64, blocks: i64, atime: i64, atime_nsec: i64,
-            mtime: i64, mtime_nsec: i64, ctime: i64, ctime_nsec: i64, __unused: [3]i64,
+            dev: u64,
+            ino: u64,
+            nlink: u64,
+            mode: u32,
+            uid: u32,
+            gid: u32,
+            __pad0: u32,
+            rdev: u64,
+            size: i64,
+            blksize: i64,
+            blocks: i64,
+            atime: i64,
+            atime_nsec: i64,
+            mtime: i64,
+            mtime_nsec: i64,
+            ctime: i64,
+            ctime_nsec: i64,
+            __unused: [3]i64,
         };
         var stat_buf: Stat = undefined;
         const rc = std.os.linux.syscall2(.fstat, @as(usize, @intCast(handle)), @intFromPtr(&stat_buf));
@@ -974,17 +1027,17 @@ export fn hajr_spawn_compartment(
     out_socket: *i32,
 ) callconv(.c) i32 {
     const allocator = std.heap.c_allocator;
-    
+
     var zig_argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer zig_argv.deinit(allocator);
-    
+
     var i: usize = 0;
     while (argv[i]) |arg| : (i += 1) {
         zig_argv.append(allocator, std.mem.span(arg)) catch return -1;
     }
-    
+
     const pid = process.spawnCompartment(allocator, std.mem.span(path), zig_argv.items, out_socket) catch return -1;
-    
+
     if (comptime builtin.os.tag == .linux and !hw.os.isAndroid()) {
         const res = std.os.linux.syscall2(.pidfd_open, pid, 0);
         if (std.os.linux.errno(res) == .SUCCESS) {
@@ -1046,17 +1099,17 @@ export fn hajr_ipc_message_checksum(
     payload_len: usize,
 ) callconv(.c) u32 {
     var crc: u32 = 0xFFFFFFFF;
-    
+
     // Hash header
     for (header[0..header_len]) |byte| {
         crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
     }
-    
+
     // Hash payload
     for (payload[0..payload_len]) |byte| {
         crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
     }
-    
+
     return crc ^ 0xFFFFFFFF;
 }
 
@@ -1325,4 +1378,102 @@ test "C-ABI hajr_ipc_send_with_ool and hajr_ipc_recv_with_ool round-trip" {
         try std.testing.expectEqual(big_len, out_msg.length);
         try std.testing.expectEqualSlices(u8, big, out_msg.data.?[0..out_msg.length]);
     }
+}
+
+test "C-ABI anonymous ring map and hajr_ring_free unmaps mapping" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const ring_size: usize = 4096;
+    const expected_total: usize = sandbox.RingConfig.METADATA_SIZE + ring_size;
+
+    const fd_u64 = __hajr_create_anonymous_ring(ring_size);
+    try std.testing.expect(fd_u64 != std.math.maxInt(u64));
+    const fd: i32 = @intCast(fd_u64);
+    defer _ = std.posix.system.close(fd);
+
+    const raw_ring = __hajr_map_anonymous_ring(fd_u64) orelse return error.MapAnonymousRingFailed;
+    const c_ring: *C_HardenedRingBuffer = @ptrCast(@alignCast(raw_ring));
+
+    try std.testing.expect(c_ring.owns_mapping);
+    try std.testing.expectEqual(expected_total, c_ring.mapped_len);
+
+    const mapped_addr = @intFromPtr(c_ring.memory_ptr);
+    const mapped_len = c_ring.mapped_len;
+
+    // Region is mapped before hajr_ring_free.
+    const msync_before = std.os.linux.syscall3(.msync, mapped_addr, mapped_len, 0);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(msync_before));
+
+    // Verify ring works while mapped.
+    const payload = "anon-ring-check";
+    try std.testing.expectEqual(@as(i32, 1), hajr_ring_write(c_ring, payload.ptr, payload.len));
+    var read_buf: [32]u8 = undefined;
+    var bytes_read: usize = 0;
+    try std.testing.expectEqual(@as(i32, 1), hajr_ring_read(c_ring, &read_buf, read_buf.len, &bytes_read));
+    try std.testing.expectEqual(payload.len, bytes_read);
+    try std.testing.expectEqualSlices(u8, payload, read_buf[0..bytes_read]);
+
+    // Freeing must unmap the anonymous ring mapping.
+    hajr_ring_free(c_ring);
+
+    const msync_after = std.os.linux.syscall3(.msync, mapped_addr, mapped_len, 0);
+    try std.testing.expectEqual(std.os.linux.E.NOMEM, std.os.linux.errno(msync_after));
+
+    // Caller-owned buffers passed to hajr_ring_init must NOT be unmapped.
+    const raw_mem = try std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(64), expected_total);
+    defer std.heap.c_allocator.free(raw_mem);
+    @memset(raw_mem, 0);
+    const caller_ring = hajr_ring_init(raw_mem.ptr, raw_mem.len, ring_size, 0, 0) orelse return error.RingInitFailed;
+    try std.testing.expect(!caller_ring.owns_mapping);
+    try std.testing.expectEqual(@as(usize, 0), caller_ring.mapped_len);
+    hajr_ring_free(caller_ring);
+    raw_mem[0] = 0x42;
+    try std.testing.expectEqual(@as(u8, 0x42), raw_mem[0]);
+}
+
+test "C-ABI hajr_ring_wait blocks until hajr_ring_signal wakes it" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const ring_size: usize = 4096;
+    const total_size = sandbox.RingConfig.METADATA_SIZE + ring_size;
+    const raw_mem = try std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(64), total_size);
+    defer std.heap.c_allocator.free(raw_mem);
+    @memset(raw_mem, 0);
+
+    const c_ring = hajr_ring_init(raw_mem.ptr, raw_mem.len, ring_size, 0, 0) orelse return error.RingInitFailed;
+    defer hajr_ring_free(c_ring);
+    try std.testing.expect(c_ring.signal_fd >= 0);
+
+    const WaitCtx = struct {
+        ring: *C_HardenedRingBuffer,
+        entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        woke: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        rc: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
+
+        fn run(self: *@This()) void {
+            self.entered.store(true, .release);
+            const res = hajr_ring_wait(self.ring);
+            self.rc.store(res, .release);
+            self.woke.store(true, .release);
+        }
+    };
+
+    var ctx = WaitCtx{ .ring = c_ring };
+    const thread = try std.Thread.spawn(.{}, WaitCtx.run, .{&ctx});
+
+    while (!ctx.entered.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    }
+
+    // Sleep 30ms to confirm hajr_ring_wait is genuinely blocking on poll().
+    var ts = std.os.linux.timespec{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
+    _ = std.os.linux.nanosleep(&ts, null);
+    try std.testing.expect(!ctx.woke.load(.acquire));
+
+    // Signal the ring and verify the waiter wakes cleanly.
+    try std.testing.expectEqual(@as(i32, 1), hajr_ring_signal(c_ring));
+    thread.join();
+
+    try std.testing.expect(ctx.woke.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 1), ctx.rc.load(.acquire));
 }
