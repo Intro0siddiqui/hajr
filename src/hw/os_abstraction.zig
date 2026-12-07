@@ -163,15 +163,12 @@ pub fn pkeyMprotect(ptr: [*]u8, len: usize, prot: std.posix.PROT, key: u32) !voi
     if (std.os.linux.errno(res) != .SUCCESS) return error.ProtectionFailed;
 }
 
-/// Create a non-blocking eventfd used for ring wakeups.
-/// AArch64 only provides `eventfd2`; x86_64 provides `eventfd` (`eventfd2` is
-/// also available but needs the newer syscall number).
+/// Create an eventfd used for ring wakeups.
+/// Uses `eventfd2` on all Linux architectures so `EFD_CLOEXEC` / `EFD_NONBLOCK`
+/// flags are honored and match the `SYS_EVENTFD2` seccomp allowlist.
 pub fn eventfdCreate(flags: u32) !OsHandle {
     if (comptime builtin.os.tag != .linux) return error.UnsupportedPlatform;
-    const res = if (comptime builtin.cpu.arch == .aarch64)
-        std.os.linux.syscall2(.eventfd2, 0, flags)
-    else
-        std.os.linux.syscall2(.eventfd, 0, flags);
+    const res = std.os.linux.syscall2(.eventfd2, 0, flags);
     if (std.os.linux.errno(res) != .SUCCESS) return error.EventFdFailed;
     return @intCast(res);
 }
@@ -358,7 +355,6 @@ pub const AccessMode = enum(u32) {
     execute = 4,
 };
 
-
 pub const FaultInfo = extern struct {
     address: usize,
     is_write: bool,
@@ -416,14 +412,12 @@ pub const LockdownError = error{
     OutOfMemory,
 };
 
-/// Per-process Landlock path rules for Linux.
-const web_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
+/// Static per-process Landlock path rules for Linux (system paths independent of user/env).
+const web_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
     // Shared libraries & dlopen (Mesa, injected bundle, codecs)
     .{ .path = "/usr/lib", .read = true },
     .{ .path = "/usr/lib64", .read = true },
     .{ .path = "/lib", .read = true },
-    .{ .path = "/home/intro/spectre-enviroment/browser/zawra-browser/webkit/build/lib", .read = true },
-    .{ .path = "/home/intro/spectre-enviroment/browser/zawra-browser/webkit/build/bin", .read = true },
     // Fonts and desktop assets
     .{ .path = "/usr/share", .read = true },
     .{ .path = "/usr/local/share", .read = true },
@@ -440,30 +434,13 @@ const web_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.z
     .{ .path = "/etc/vulkan", .read = true },
     .{ .path = "/sys/dev/char", .read = true },
     .{ .path = "/sys/devices", .read = true },
-    // Audio (PipeWire / PulseAudio Unix domain sockets)
-    .{ .path = "/run/user/1000/pipewire-0", .read = true, .write = true },
-    .{ .path = "/run/user/1000/pulse", .read = true, .write = true },
-    // XDG Document Portal & user media/downloads (read-only for file picker)
-    .{ .path = "/run/user/1000/doc", .read = true },
-    .{ .path = "/home/intro/Pictures", .read = true },
-    .{ .path = "/home/intro/Downloads", .read = true },
-    .{ .path = "/home/intro/Desktop", .read = true },
-    .{ .path = "/home/intro/Documents", .read = true },
     // Profile + caches
-    .{ .path = "/home/intro/.zawra", .read = true, .write = true },
     .{ .path = "/tmp/zawra-profile", .read = true, .write = true },
     .{ .path = "/tmp", .read = true, .write = true },
 } else undefined;
 
-const network_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
-    // XDG Document Portal & user media/downloads (read-only for file upload bodies)
-    .{ .path = "/run/user/1000/doc", .read = true },
-    .{ .path = "/home/intro/Pictures", .read = true },
-    .{ .path = "/home/intro/Downloads", .read = true },
-    .{ .path = "/home/intro/Desktop", .read = true },
-    .{ .path = "/home/intro/Documents", .read = true },
+const network_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
     // Profile + caches
-    .{ .path = "/home/intro/.zawra", .read = true, .write = true },
     .{ .path = "/tmp/zawra-profile", .read = true, .write = true },
     .{ .path = "/tmp", .read = true, .write = true },
     // Standard devices
@@ -481,7 +458,7 @@ const network_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlo
     .{ .path = "/etc/pki", .read = true },
 } else undefined;
 
-const gpu_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
+const gpu_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
     // GPU device access & shared memory
     .{ .path = "/dev/dri", .read = true, .write = true },
     .{ .path = "/dev/shm", .read = true, .write = true },
@@ -492,6 +469,133 @@ const gpu_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.z
     .{ .path = "/tmp/zawra-profile", .read = true, .write = true },
     .{ .path = "/tmp", .read = true, .write = true },
 } else undefined;
+
+fn getEnvSlice(name: [*:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name) orelse return null;
+    const slice = std.mem.span(raw);
+    if (slice.len == 0) return null;
+    return slice;
+}
+
+/// Stack-backed Landlock rule builder that combines static system rules with
+/// runtime-resolved `$HOME`, `$XDG_RUNTIME_DIR` (falling back to `/run/user/<uid>`),
+/// and `$ZAWRA_WEBKIT_BUILD_DIR` paths without heap allocation.
+///
+/// Must be populated in place via `populate` or `populateWithEnv` so dynamic
+/// `PathRule.path` pointers remain valid for the lifetime of the struct.
+pub const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
+    const landlock = @import("landlock.zig");
+    const max_rules = 48;
+    const max_path_bytes = 8192;
+
+    rules: [max_rules]landlock.PathRule = undefined,
+    rule_count: usize = 0,
+    path_buf: [max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+
+    fn appendStatic(self: *@This(), static_rules: []const landlock.PathRule) void {
+        for (static_rules) |rule| {
+            if (self.rule_count >= max_rules) return;
+            self.rules[self.rule_count] = rule;
+            self.rule_count += 1;
+        }
+    }
+
+    fn appendJoined(self: *@This(), base: []const u8, suffix: []const u8, read: bool, write: bool) void {
+        if (self.rule_count >= max_rules) return;
+        const trimmed = std.mem.trimEnd(u8, base, "/");
+        const needed = trimmed.len + 1 + suffix.len + 1;
+        if (needed > self.path_buf.len - self.path_len) return;
+
+        const start = self.path_len;
+        @memcpy(self.path_buf[start .. start + trimmed.len], trimmed);
+        self.path_buf[start + trimmed.len] = '/';
+        @memcpy(self.path_buf[start + trimmed.len + 1 .. start + trimmed.len + 1 + suffix.len], suffix);
+        self.path_buf[start + trimmed.len + 1 + suffix.len] = 0;
+        self.path_len += needed;
+
+        self.rules[self.rule_count] = .{
+            .path = @ptrCast(&self.path_buf[start]),
+            .read = read,
+            .write = write,
+        };
+        self.rule_count += 1;
+    }
+
+    pub fn populateWithEnv(
+        self: *@This(),
+        process_type: ProcessType,
+        home: ?[]const u8,
+        xdg_runtime_dir: ?[]const u8,
+        uid: u32,
+        webkit_build_dir: ?[]const u8,
+    ) []const landlock.PathRule {
+        self.rule_count = 0;
+        self.path_len = 0;
+
+        var uid_runtime_buf: [32]u8 = undefined;
+        const runtime_dir: []const u8 = if (xdg_runtime_dir) |dir|
+            if (dir.len > 0) dir else std.fmt.bufPrint(&uid_runtime_buf, "/run/user/{d}", .{uid}) catch unreachable
+        else
+            std.fmt.bufPrint(&uid_runtime_buf, "/run/user/{d}", .{uid}) catch unreachable;
+
+        switch (process_type) {
+            .web => {
+                self.appendStatic(web_static_landlock_rules);
+                if (webkit_build_dir) |build_dir| {
+                    if (build_dir.len > 0) {
+                        self.appendJoined(build_dir, "lib", true, false);
+                        self.appendJoined(build_dir, "bin", true, false);
+                    }
+                }
+                // Audio (PipeWire / PulseAudio Unix domain sockets) & XDG Document Portal
+                self.appendJoined(runtime_dir, "pipewire-0", true, true);
+                self.appendJoined(runtime_dir, "pulse", true, true);
+                self.appendJoined(runtime_dir, "doc", true, false);
+                if (home) |h| {
+                    if (h.len > 0) {
+                        // User media/downloads (read-only for file picker) & profile
+                        self.appendJoined(h, "Pictures", true, false);
+                        self.appendJoined(h, "Downloads", true, false);
+                        self.appendJoined(h, "Desktop", true, false);
+                        self.appendJoined(h, "Documents", true, false);
+                        self.appendJoined(h, ".zawra", true, true);
+                    }
+                }
+            },
+            .network => {
+                self.appendStatic(network_static_landlock_rules);
+                // XDG Document Portal (read-only for file upload bodies)
+                self.appendJoined(runtime_dir, "doc", true, false);
+                if (home) |h| {
+                    if (h.len > 0) {
+                        // User media/downloads (read-only for file upload bodies) & profile
+                        self.appendJoined(h, "Pictures", true, false);
+                        self.appendJoined(h, "Downloads", true, false);
+                        self.appendJoined(h, "Desktop", true, false);
+                        self.appendJoined(h, "Documents", true, false);
+                        self.appendJoined(h, ".zawra", true, true);
+                    }
+                }
+            },
+            .gpu => {
+                self.appendStatic(gpu_static_landlock_rules);
+            },
+        }
+
+        return self.rules[0..self.rule_count];
+    }
+
+    pub fn populate(self: *@This(), process_type: ProcessType) []const landlock.PathRule {
+        return self.populateWithEnv(
+            process_type,
+            getEnvSlice("HOME"),
+            getEnvSlice("XDG_RUNTIME_DIR"),
+            std.os.linux.getuid(),
+            getEnvSlice("ZAWRA_WEBKIT_BUILD_DIR"),
+        );
+    }
+} else struct {};
 
 /// Seal the current process for all future operations.
 ///
@@ -515,11 +619,8 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
             const seccomp = @import("seccomp.zig");
             const landlock = @import("landlock.zig");
 
-            const rules = switch (process_type) {
-                .web => web_landlock_rules,
-                .network => network_landlock_rules,
-                .gpu => gpu_landlock_rules,
-            };
+            var rule_set: LandlockRuleSet = .{};
+            const rules = rule_set.populate(process_type);
 
             // Apply Landlock first so its ruleset creation and restrictions occur before Seccomp BPF filters engage.
             // A kernel without Landlock support must not abort sealing: fall through to Seccomp.
@@ -576,8 +677,8 @@ pub fn sleepNs(ns: u64) void {
     }
 }
 
-pub const FUTEX_WAIT_PRIVATE: u32 = 128; // FUTEX_WAIT (0) | FUTEX_PRIVATE_FLAG (128)
-pub const FUTEX_WAKE_PRIVATE: u32 = 129; // FUTEX_WAKE (1) | FUTEX_PRIVATE_FLAG (128)
+pub const FUTEX_WAIT: u32 = 0; // Shared cross-process futex wait (no FUTEX_PRIVATE_FLAG)
+pub const FUTEX_WAKE: u32 = 1; // Shared cross-process futex wake (no FUTEX_PRIVATE_FLAG)
 
 const win32_synch = if (builtin.os.tag == .windows) struct {
     pub const INFINITE: std.os.windows.DWORD = 0xFFFFFFFF;
@@ -609,13 +710,16 @@ const darwin_synch = if (builtin.os.tag == .macos) struct {
 
 pub fn futexWait(addr: *volatile u32, expected: u32) void {
     if (comptime builtin.os.tag == .linux) {
-        _ = std.os.linux.syscall4(
-            .futex,
-            @intFromPtr(addr),
-            FUTEX_WAIT_PRIVATE,
-            expected,
-            0,
-        );
+        while (true) {
+            const rc = std.os.linux.syscall4(
+                .futex,
+                @intFromPtr(addr),
+                FUTEX_WAIT,
+                expected,
+                0,
+            );
+            if (std.os.linux.errno(rc) != .INTR) break;
+        }
     } else if (comptime builtin.os.tag == .macos) {
         const ptr: ?*const anyopaque = @ptrCast(@volatileCast(addr));
         const res = darwin_synch.__ulock_wait(darwin_synch.UL_COMPARE_AND_WAIT_SHARED, ptr, @as(u64, expected), 0);
@@ -633,7 +737,7 @@ pub fn futexWake(addr: *volatile u32, count: u32) void {
         _ = std.os.linux.syscall3(
             .futex,
             @intFromPtr(addr),
-            FUTEX_WAKE_PRIVATE,
+            FUTEX_WAKE,
             count,
         );
     } else if (comptime builtin.os.tag == .macos) {
@@ -654,3 +758,86 @@ pub fn futexWake(addr: *volatile u32, count: u32) void {
     }
 }
 
+test "eventfdCreate honors EFD_CLOEXEC and EFD_NONBLOCK on linux" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const fd = try eventfdCreate(std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
+    defer fileClose(fd);
+
+    const fd_flags = std.os.linux.syscall2(.fcntl, @as(usize, @intCast(fd)), std.os.linux.F.GETFD);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(fd_flags));
+    try std.testing.expect((fd_flags & std.os.linux.FD_CLOEXEC) != 0);
+
+    const fl_flags = std.os.linux.syscall2(.fcntl, @as(usize, @intCast(fd)), std.os.linux.F.GETFL);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(fl_flags));
+    const status_flags: std.os.linux.O = @bitCast(@as(u32, @truncate(fl_flags)));
+    try std.testing.expect(status_flags.NONBLOCK);
+
+    var val: u64 = 0;
+    const read_rc = std.os.linux.syscall3(.read, @as(usize, @intCast(fd)), @intFromPtr(&val), @sizeOf(u64));
+    try std.testing.expectEqual(std.os.linux.E.AGAIN, std.os.linux.errno(read_rc));
+}
+
+test "shared futexWake returns cleanly and uses shared opcodes" {
+    try std.testing.expectEqual(@as(u32, 0), FUTEX_WAIT);
+    try std.testing.expectEqual(@as(u32, 1), FUTEX_WAKE);
+
+    var word: u32 = 0;
+    futexWake(&word, 1);
+    // Mismatched expected value returns immediately without blocking.
+    futexWait(&word, 1);
+}
+
+test "dynamic landlock rule builder resolves HOME, XDG_RUNTIME_DIR, uid fallback, and ZAWRA_WEBKIT_BUILD_DIR" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const landlock = @import("landlock.zig");
+    const hasRule = struct {
+        fn find(rules: []const landlock.PathRule, path: []const u8, read: bool, write: bool) bool {
+            for (rules) |r| {
+                if (std.mem.eql(u8, std.mem.span(r.path), path) and r.read == read and r.write == write) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }.find;
+
+    var web_set: LandlockRuleSet = .{};
+    const web_rules = web_set.populateWithEnv(
+        .web,
+        "/home/alice/",
+        "/run/user/2042/",
+        2042,
+        "/opt/webkit/build/",
+    );
+    try std.testing.expect(hasRule(web_rules, "/usr/lib", true, false));
+    try std.testing.expect(hasRule(web_rules, "/tmp/zawra-profile", true, true));
+    try std.testing.expect(hasRule(web_rules, "/opt/webkit/build/lib", true, false));
+    try std.testing.expect(hasRule(web_rules, "/opt/webkit/build/bin", true, false));
+    try std.testing.expect(hasRule(web_rules, "/run/user/2042/pipewire-0", true, true));
+    try std.testing.expect(hasRule(web_rules, "/run/user/2042/pulse", true, true));
+    try std.testing.expect(hasRule(web_rules, "/run/user/2042/doc", true, false));
+    try std.testing.expect(hasRule(web_rules, "/home/alice/Pictures", true, false));
+    try std.testing.expect(hasRule(web_rules, "/home/alice/Downloads", true, false));
+    try std.testing.expect(hasRule(web_rules, "/home/alice/Desktop", true, false));
+    try std.testing.expect(hasRule(web_rules, "/home/alice/Documents", true, false));
+    try std.testing.expect(hasRule(web_rules, "/home/alice/.zawra", true, true));
+    for (web_rules) |r| {
+        const p = std.mem.span(r.path);
+        try std.testing.expect(std.mem.indexOf(u8, p, "/home/intro") == null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "/run/user/1000") == null);
+    }
+
+    var net_set: LandlockRuleSet = .{};
+    const net_rules = net_set.populateWithEnv(.network, "/home/bob", null, 1234, null);
+    try std.testing.expect(hasRule(net_rules, "/run/user/1234/doc", true, false));
+    try std.testing.expect(hasRule(net_rules, "/home/bob/.zawra", true, true));
+    try std.testing.expect(hasRule(net_rules, "/etc/ssl/certs", true, false));
+
+    var gpu_set: LandlockRuleSet = .{};
+    const gpu_rules = gpu_set.populateWithEnv(.gpu, "/home/bob", null, 1234, null);
+    try std.testing.expect(hasRule(gpu_rules, "/dev/dri", true, true));
+    try std.testing.expect(hasRule(gpu_rules, "/dev/shm", true, true));
+    try std.testing.expect(hasRule(gpu_rules, "/tmp/zawra-profile", true, true));
+}
