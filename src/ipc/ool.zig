@@ -84,6 +84,7 @@ pub const RingView = struct {
 pub const OolError = error{
     RingFull,
     RingPoisoned,
+    CorruptRingIndices,
     InvalidRingSize,
     InvalidFrameMagic,
     InvalidFrameFlags,
@@ -95,6 +96,7 @@ pub const OolError = error{
     MemfdTruncateFailed,
     MemfdWriteFailed,
     MemfdStatFailed,
+    MemfdUnsealed,
     FdSendFailed,
     FdRecvFailed,
     MmapFailed,
@@ -179,6 +181,7 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
     pub const F_SEAL_SHRINK: usize = 0x0002;
     pub const F_SEAL_GROW: usize = 0x0004;
     pub const F_SEAL_WRITE: usize = 0x0008;
+    pub const REQUIRED_RECV_SEALS: usize = F_SEAL_SHRINK | F_SEAL_WRITE;
     pub const ALL_READONLY_SEALS: usize = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
 
     const SEEK_END: usize = 2;
@@ -340,6 +343,33 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
         return recvFdWithPoll(sock, FD_POLL_TIMEOUT_MS, FD_POLL_MAX_RETRIES);
     }
 
+    fn closeAllControlFds(ctrl_buf: []const u8, controllen: usize) void {
+        const limit = @min(controllen, ctrl_buf.len);
+        var offset: usize = 0;
+        while (offset + CMSG_HDR_ALIGNED <= limit) {
+            const cmsg: *const linux.cmsghdr = @ptrCast(@alignCast(&ctrl_buf[offset]));
+            const cmsg_len: usize = @intCast(cmsg.len);
+            if (cmsg_len < CMSG_HDR_ALIGNED) break;
+            const cmsg_end = @min(offset + cmsg_len, limit);
+            if (cmsg.level == linux.SOL.SOCKET and cmsg.type == linux.SCM.RIGHTS) {
+                const data_start = offset + CMSG_HDR_ALIGNED;
+                if (cmsg_end > data_start) {
+                    const cmsg_data_len = cmsg_end - data_start;
+                    const num_fds = cmsg_data_len / @sizeOf(i32);
+                    for (0..num_fds) |i| {
+                        var fd: i32 = -1;
+                        const fd_off = data_start + i * @sizeOf(i32);
+                        @memcpy(std.mem.asBytes(&fd), ctrl_buf[fd_off .. fd_off + @sizeOf(i32)]);
+                        if (fd >= 0) _ = std.posix.system.close(fd);
+                    }
+                }
+            }
+            const step = cmsgAlign(cmsg_len);
+            if (step == 0 or step > limit - offset) break;
+            offset += step;
+        }
+    }
+
     fn recvFdWithPoll(sock: i32, timeout_ms: i32, max_retries: u32) OolError!i32 {
         if (sock < 0) return error.FdChannelRequired;
 
@@ -375,37 +405,40 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
                 }
                 continue;
             }
-            if (err != .SUCCESS or rc == 0) return error.FdRecvFailed;
+            if (err != .SUCCESS) return error.FdRecvFailed;
+            if (rc == 0) {
+                closeAllControlFds(&ctrl_buf, @intCast(msg.controllen));
+                return error.FdRecvFailed;
+            }
             break;
         }
 
+        const controllen: usize = @intCast(msg.controllen);
         if ((msg.flags & linux.MSG.CTRUNC) != 0) {
-            if (msg.controllen >= CMSG_LEN_FD) {
-                const trunc_cmsg: *const linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
-                if (trunc_cmsg.level == linux.SOL.SOCKET and
-                    trunc_cmsg.type == linux.SCM.RIGHTS and
-                    trunc_cmsg.len >= CMSG_LEN_FD)
-                {
-                    var leaked_fd: i32 = -1;
-                    @memcpy(
-                        std.mem.asBytes(&leaked_fd),
-                        ctrl_buf[CMSG_HDR_ALIGNED .. CMSG_HDR_ALIGNED + @sizeOf(i32)],
-                    );
-                    if (leaked_fd >= 0) _ = std.posix.system.close(leaked_fd);
-                }
-            }
+            closeAllControlFds(&ctrl_buf, controllen);
             return error.FdRecvFailed;
         }
 
-        if (msg.controllen < CMSG_LEN_FD) {
+        if (controllen < CMSG_LEN_FD) {
+            closeAllControlFds(&ctrl_buf, controllen);
             return error.FdRecvFailed;
         }
 
         const cmsg: *const linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
+        const cmsg_len: usize = @intCast(cmsg.len);
         if (cmsg.level != linux.SOL.SOCKET or
             cmsg.type != linux.SCM.RIGHTS or
-            cmsg.len < CMSG_LEN_FD)
+            cmsg_len < CMSG_LEN_FD)
         {
+            closeAllControlFds(&ctrl_buf, controllen);
+            return error.FdRecvFailed;
+        }
+
+        const cmsg_end = @min(cmsg_len, @min(controllen, ctrl_buf.len));
+        const cmsg_data_len = cmsg_end - CMSG_HDR_ALIGNED;
+        const num_fds = cmsg_data_len / @sizeOf(i32);
+        if (num_fds != 1 or cmsg_data_len != @sizeOf(i32)) {
+            closeAllControlFds(&ctrl_buf, controllen);
             return error.FdRecvFailed;
         }
 
@@ -490,7 +523,11 @@ pub fn send(
         const total_len = @sizeOf(OolFrameHeader) + payload.len;
         const write_idx = meta.write_index.load(.acquire);
         const read_idx = meta.read_index.load(.acquire);
-        const used = @as(usize, @intCast(write_idx -% read_idx));
+        const used_u64 = write_idx -% read_idx;
+        if (used_u64 > ring.size) {
+            return error.CorruptRingIndices;
+        }
+        const used: usize = @intCast(used_u64);
         const avail = ring.size - used;
         if (total_len > avail) {
             return error.RingFull;
@@ -527,7 +564,11 @@ pub fn send(
     // a memfd or sending an FD over the socket.
     const write_idx = meta.write_index.load(.acquire);
     const read_idx = meta.read_index.load(.acquire);
-    const used = @as(usize, @intCast(write_idx -% read_idx));
+    const used_u64 = write_idx -% read_idx;
+    if (used_u64 > ring.size) {
+        return error.CorruptRingIndices;
+    }
+    const used: usize = @intCast(used_u64);
     const avail = ring.size - used;
     if (@sizeOf(OolFrameHeader) > avail) {
         return error.RingFull;
@@ -583,7 +624,11 @@ pub fn recv(
 
     const write_idx = meta.write_index.load(.acquire);
     const read_idx = meta.read_index.load(.acquire);
-    const avail = @as(usize, @intCast(write_idx -% read_idx));
+    const used_u64 = write_idx -% read_idx;
+    if (used_u64 > ring.size) {
+        return error.CorruptRingIndices;
+    }
+    const avail: usize = @intCast(used_u64);
     if (avail < @sizeOf(OolFrameHeader)) {
         return null;
     }
@@ -649,7 +694,17 @@ pub fn recv(
 
         const payload_len: usize = @intCast(header.payload_len);
         const fd = try linux_ool.recvFd(fd_sock);
+        // Once recvFd has popped the FD datagram from fd_sock, advance read_index
+        // past the 16-byte OolFrameHeader before any subsequent validation error
+        // so the ring and fd_sock never desync on the next recv().
+        meta.read_index.store(read_idx +% @sizeOf(OolFrameHeader), .release);
         errdefer _ = std.posix.system.close(fd);
+
+        // Require F_SEAL_SHRINK | F_SEAL_WRITE before mmap to prevent SIGBUS DoS / TOCTOU.
+        const seals = linux_ool.getSeals(fd) orelse return error.MemfdUnsealed;
+        if ((seals & linux_ool.REQUIRED_RECV_SEALS) != linux_ool.REQUIRED_RECV_SEALS) {
+            return error.MemfdUnsealed;
+        }
 
         // Verify the backing memfd size matches the descriptor exactly.
         const actual_size = try linux_ool.getMemfdSize(fd);
@@ -659,8 +714,6 @@ pub fn recv(
 
         const mapped = try linux_ool.mmapReadOnly(fd, payload_len);
         errdefer std.posix.munmap(mapped);
-
-        meta.read_index.store(read_idx +% @sizeOf(OolFrameHeader), .release);
 
         return OolMessage{
             .data = mapped[0..payload_len],
@@ -1117,6 +1170,168 @@ test "OOL spillover: non-blocking SOCK_DGRAM sendFd/recvFd and EAGAIN poll retry
 
     // 3. Empty SOCK_NONBLOCK socket hits EAGAIN and fails cleanly after bounded poll retries.
     try std.testing.expectError(error.FdRecvFailed, linux_ool.recvFdWithPoll(sv[1], 10, 2));
+
+    const fds_after = try test_helpers.countOpenFds();
+    try std.testing.expectEqual(fds_before, fds_after);
+}
+
+test "OOL spillover: unsealed memfd rejected without ring/fd_sock desync or FD leak" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    var ring = try sandbox.HardenedRingBuffer.create(4096, .{ .value = 0, .tier = 0 }, .trusted);
+    defer ring.destroy();
+
+    const sv = try test_helpers.createUnixDgramPair();
+    defer _ = std.posix.system.close(sv[0]);
+    defer _ = std.posix.system.close(sv[1]);
+
+    const fds_before = try test_helpers.countOpenFds();
+
+    // 1. Send an unsealed memfd (no F_SEAL_SHRINK / F_SEAL_WRITE) + matching ring header.
+    const unsealed_payload = "unsealed-memfd-data";
+    const name: [*:0]const u8 = "hajr-unsealed";
+    const fd_rc = linux.syscall2(.memfd_create, @intFromPtr(name), linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fd_rc));
+    const unsealed_fd: i32 = @intCast(fd_rc);
+    defer _ = std.posix.system.close(unsealed_fd);
+
+    const trunc_rc = linux.syscall2(.ftruncate, @as(usize, @intCast(unsealed_fd)), unsealed_payload.len);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(trunc_rc));
+    _ = std.posix.system.pwrite(unsealed_fd, unsealed_payload.ptr, unsealed_payload.len, 0);
+
+    try linux_ool.sendFd(sv[0], unsealed_fd);
+    const bad_hdr = OolFrameHeader{
+        .magic = FRAME_MAGIC,
+        .flags = FRAME_FLAG_OOL_MEMFD,
+        .payload_len = unsealed_payload.len,
+    };
+    try ring.write(std.mem.asBytes(&bad_hdr));
+
+    // 2. Queue a legitimate OOL message immediately behind it.
+    const good_len: usize = 4096;
+    const good_payload = try std.testing.allocator.alloc(u8, good_len);
+    defer std.testing.allocator.free(good_payload);
+    test_helpers.fillPattern(good_payload, 0x7E);
+    const send_res = try sendHardened(&ring, sv[0], good_payload, .{});
+    try std.testing.expectEqual(DeliveryMode.ool_memfd, send_res.mode);
+
+    // First recv must reject the unsealed memfd AND consume its 16-byte header.
+    try std.testing.expectError(
+        error.MemfdUnsealed,
+        recvHardened(&ring, sv[1], std.testing.allocator, .{}),
+    );
+
+    // Second recv must cleanly receive the follow-up OOL message with zero desync.
+    {
+        var good_msg = (try recvHardened(&ring, sv[1], std.testing.allocator, .{})) orelse return error.TestExpectedMessage;
+        defer good_msg.release();
+        try std.testing.expect(good_msg.is_ool);
+        try std.testing.expectEqualSlices(u8, good_payload, good_msg.data);
+    }
+
+    // Close our local test unsealed_fd before checking for leaked FDs.
+    // Note: defer above would close it later, so check fds_before + 1 here.
+    const fds_after = try test_helpers.countOpenFds();
+    try std.testing.expectEqual(fds_before + 1, fds_after);
+}
+
+test "OOL spillover: corrupted ring indices (used > ring.size) rejected without panic" {
+    var ring = try sandbox.HardenedRingBuffer.create(4096, .{ .value = 0, .tier = 0 }, .trusted);
+    defer ring.destroy();
+
+    // Corrupt indices so write_index -% read_index > ring.size (would underflow ring.size - used).
+    ring.metadata.read_index.store(100, .release);
+    ring.metadata.write_index.store(100 + 4096 + 16, .release);
+
+    // Inline send path must reject with CorruptRingIndices.
+    try std.testing.expectError(
+        error.CorruptRingIndices,
+        sendHardened(&ring, -1, "hello", .{}),
+    );
+
+    // Recv path must reject with CorruptRingIndices.
+    try std.testing.expectError(
+        error.CorruptRingIndices,
+        recvHardened(&ring, -1, std.testing.allocator, .{}),
+    );
+
+    // OOL send path must also reject with CorruptRingIndices on Linux.
+    if (comptime builtin.os.tag == .linux) {
+        const sv = try test_helpers.createUnixDgramPair();
+        defer _ = std.posix.system.close(sv[0]);
+        defer _ = std.posix.system.close(sv[1]);
+
+        var big: [3000]u8 = [_]u8{0x42} ** 3000;
+        try std.testing.expectError(
+            error.CorruptRingIndices,
+            sendHardened(&ring, sv[0], &big, .{}),
+        );
+    }
+
+    // Also test wrapped-around underflow case (read_index > write_index by small amount).
+    ring.metadata.read_index.store(500, .release);
+    ring.metadata.write_index.store(499, .release);
+    try std.testing.expectError(
+        error.CorruptRingIndices,
+        sendHardened(&ring, -1, "wrap", .{}),
+    );
+    try std.testing.expectError(
+        error.CorruptRingIndices,
+        recvHardened(&ring, -1, std.testing.allocator, .{}),
+    );
+}
+
+test "OOL spillover: multi-FD SCM_RIGHTS datagram rejected with zero FD leaks" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const sv = try test_helpers.createUnixDgramPair();
+    defer _ = std.posix.system.close(sv[0]);
+    defer _ = std.posix.system.close(sv[1]);
+
+    const fd1 = (try linux_ool.createSealedMemfd("multi-fd-1")).fd;
+    defer _ = std.posix.system.close(fd1);
+    const fd2 = (try linux_ool.createSealedMemfd("multi-fd-2")).fd;
+    defer _ = std.posix.system.close(fd2);
+
+    const fds_before = try test_helpers.countOpenFds();
+
+    // Craft an SCM_RIGHTS message carrying 2 FDs (fits inside 24-byte CMSG_SPACE_FD on 64-bit
+    // without triggering MSG_CTRUNC!).
+    const cmsg_hdr_len = linux_ool.CMSG_HDR_ALIGNED;
+    const two_fd_cmsg_len = cmsg_hdr_len + 2 * @sizeOf(i32);
+    const two_fd_cmsg_space = linux_ool.cmsgAlign(two_fd_cmsg_len);
+
+    var sentinel: [1]u8 = .{'X'};
+    var iov = [_]std.posix.iovec_const{.{
+        .base = &sentinel,
+        .len = sentinel.len,
+    }};
+    var ctrl_buf: [64]u8 align(@alignOf(linux.cmsghdr)) = [_]u8{0} ** 64;
+    const cmsg: *linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
+    cmsg.* = .{
+        .len = two_fd_cmsg_len,
+        .level = linux.SOL.SOCKET,
+        .type = linux.SCM.RIGHTS,
+    };
+    const fds_pair = [2]i32{ fd1, fd2 };
+    @memcpy(ctrl_buf[cmsg_hdr_len .. cmsg_hdr_len + 2 * @sizeOf(i32)], std.mem.asBytes(&fds_pair));
+
+    const msg = linux.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &ctrl_buf[0],
+        .controllen = two_fd_cmsg_space,
+        .flags = 0,
+    };
+    const send_rc = linux.sendmsg(sv[0], &msg, linux.MSG.NOSIGNAL);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(send_rc));
+
+    // recvFd must reject the 2-FD datagram and close BOTH received FDs.
+    try std.testing.expectError(error.FdRecvFailed, linux_ool.recvFd(sv[1]));
 
     const fds_after = try test_helpers.countOpenFds();
     try std.testing.expectEqual(fds_before, fds_after);
