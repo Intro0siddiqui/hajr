@@ -1,11 +1,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const comptime_safety = @import("../comptime_safety.zig");
 
 comptime {
     if (builtin.os.tag != .linux) @compileError("seccomp is Linux-specific");
 }
 
 const sock_filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+comptime {
+    comptime_safety.assertPod(sock_filter);
+}
 const sock_fprog = extern struct { len: u16, filter: [*]const sock_filter };
 
 const BPF_LD: u16 = 0x00;
