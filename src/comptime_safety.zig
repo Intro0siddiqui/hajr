@@ -9,14 +9,18 @@
 //! - `assertPod(T)` / `isPod(T)`: verifies plain-old-data wire/IPC layout
 //!   (`extern`/`packed` struct or union, or primitive/array/vector, no pointers,
 //!   `@sizeOf(T) > 0`).
-//! - `assertNoEscapeReturn(Fn)` & `withScratch(arena, workFn, args)`:
-//!   escape-proof scratch arena wrapper that statically forbids returning
-//!   pointers or slices referencing arena-allocated memory before reset.
+//! - `assertNoEscapeReturn(Fn)`, `assertSafeScratchArgs(ArgsT)` &
+//!   `withScratch(arena, workFn, args)`: escape-proof scratch arena wrapper
+//!   that statically forbids returning pointers/slices or passing mutable
+//!   pointer-carrying out-parameters or allocator handles, and guards against
+//!   nested re-entrancy on the same arena.
 //! - `Handle(Tag)`: nominal generational handle (`index: u32`, `generation: u32`)
 //!   preventing cross-pool mixups and raw-pointer dangling.
 //! - `UnsealedMemfd` / `SealedMemfd`: distinct zero-cost nominal typestates
-//!   requiring Linux `F_SEAL_SHRINK | F_SEAL_WRITE` verification before a
-//!   descriptor can be treated as safe to `mmap`.
+//!   (`SealedMemfd` is an open `enum(i32)` blocking struct-literal construction
+//!   and in-place field mutation; explicit `@enumFromInt`/`@bitCast` remains
+//!   greppable) requiring Linux `F_SEAL_SHRINK | F_SEAL_WRITE` verification
+//!   before a descriptor can be treated as safe to `mmap`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -184,18 +188,131 @@ pub fn assertNoEscapeReturn(comptime Fn: anytype) void {
     assertNoPointers(Payload);
 }
 
+/// Recursively inspects a single argument type passed to `withScratch` and
+/// returns an error diagnostic string if it could smuggle arena-backed pointers
+/// out via a mutable out-parameter or expose an allocator/arena handle for
+/// nested resets.
+fn scratchArgDiagnostic(comptime T: type) ?[]const u8 {
+    if (T == std.mem.Allocator) {
+        return "type 'std.mem.Allocator' is forbidden in scratch args";
+    }
+    if (T == std.heap.ArenaAllocator) {
+        return "type 'std.heap.ArenaAllocator' is forbidden in scratch args";
+    }
+
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| {
+            if (ptr.child == std.heap.ArenaAllocator) {
+                return "pointer to 'std.heap.ArenaAllocator' ('" ++ @typeName(T) ++ "') is forbidden in scratch args";
+            }
+            if (ptr.child == std.mem.Allocator) {
+                return "pointer to 'std.mem.Allocator' ('" ++ @typeName(T) ++ "') is forbidden in scratch args";
+            }
+            if (!ptr.is_const and comptime hasPointers(ptr.child)) {
+                return "mutable out-pointer '" ++ @typeName(T) ++ "' whose pointee contains pointers is forbidden in scratch args";
+            }
+            return null;
+        },
+        .optional => |opt| scratchArgDiagnostic(opt.child),
+        .array => |arr| scratchArgDiagnostic(arr.child),
+        .vector => |vec| scratchArgDiagnostic(vec.child),
+        .error_union => |eu| scratchArgDiagnostic(eu.payload),
+        .@"struct" => |st| {
+            inline for (st.fields) |field| {
+                if (comptime scratchArgDiagnostic(field.type)) |msg| {
+                    return "field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+                }
+            }
+            return null;
+        },
+        .@"union" => |un| {
+            inline for (un.fields) |field| {
+                if (comptime scratchArgDiagnostic(field.type)) |msg| {
+                    return "union field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+                }
+            }
+            return null;
+        },
+        else => null,
+    };
+}
+
+/// Inspects an argument tuple/struct type `ArgsT` passed to `withScratch`.
+fn scratchArgsDiagnostic(comptime ArgsT: type) ?[]const u8 {
+    const info = @typeInfo(ArgsT);
+    if (info != .@"struct") {
+        return "args must be a tuple or struct, got '" ++ @typeName(ArgsT) ++ "'";
+    }
+    inline for (info.@"struct".fields) |field| {
+        if (comptime scratchArgDiagnostic(field.type)) |msg| {
+            return "argument '" ++ field.name ++ "' (" ++ @typeName(field.type) ++ "): " ++ msg;
+        }
+    }
+    return null;
+}
+
+/// Returns `true` at comptime if every argument type in `ArgsT` is safe to pass
+/// into `withScratch` (no `std.mem.Allocator` or `ArenaAllocator` handles, and
+/// no mutable pointers whose pointee contains pointers).
+pub fn hasSafeScratchArgs(comptime ArgsT: type) bool {
+    return comptime scratchArgsDiagnostic(ArgsT) == null;
+}
+
+/// Emits a `@compileError` if any argument in `ArgsT` is an allocator/arena
+/// handle (`std.mem.Allocator`, `*std.heap.ArenaAllocator`,
+/// `*const std.heap.ArenaAllocator`) or a mutable pointer whose pointee
+/// satisfies `hasPointers(child)` (e.g. `*[]u8`, `**T`, `*StructWithSlice`).
+pub fn assertSafeScratchArgs(comptime ArgsT: type) void {
+    if (comptime scratchArgsDiagnostic(ArgsT)) |msg| {
+        @compileError("comptime_safety.assertSafeScratchArgs failed: " ++ msg);
+    }
+}
+
+const ActiveScratchFrame = struct {
+    arena: *const std.heap.ArenaAllocator,
+    prev: ?*const ActiveScratchFrame,
+};
+
+threadlocal var active_scratch_frame: ?*const ActiveScratchFrame = null;
+
+fn isArenaActive(arena: *const std.heap.ArenaAllocator) bool {
+    var cur = active_scratch_frame;
+    while (cur) |frame| {
+        if (frame.arena == arena) return true;
+        cur = frame.prev;
+    }
+    return false;
+}
+
 /// Executes `workFn(arena.allocator(), args...)` and resets `arena` with
 /// `.retain_capacity` on return (including error paths).
 ///
-/// Compile-time enforces `assertNoEscapeReturn(workFn)` so no pointer or slice
-/// into scratch arena memory can escape past the reset boundary.
+/// Compile-time enforces both `assertNoEscapeReturn(workFn)` and
+/// `assertSafeScratchArgs(@TypeOf(args))` so no pointer or slice into scratch
+/// arena memory can escape via the return value or mutable out-parameters, and
+/// guards at runtime against nested `withScratch` re-entrancy on the same arena.
 pub fn withScratch(
     arena: *std.heap.ArenaAllocator,
     comptime workFn: anytype,
     args: anytype,
 ) fnReturnType(workFn) {
     comptime assertNoEscapeReturn(workFn);
-    defer _ = arena.reset(.retain_capacity);
+    comptime assertSafeScratchArgs(@TypeOf(args));
+
+    if (isArenaActive(arena)) {
+        @panic("comptime_safety.withScratch: nested re-entrancy on the same ArenaAllocator is forbidden");
+    }
+
+    const frame: ActiveScratchFrame = .{
+        .arena = arena,
+        .prev = active_scratch_frame,
+    };
+    active_scratch_frame = &frame;
+    defer {
+        active_scratch_frame = frame.prev;
+        _ = arena.reset(.retain_capacity);
+    }
+
     return @call(.auto, workFn, .{arena.allocator()} ++ args);
 }
 
@@ -277,11 +394,17 @@ pub const UnsealedMemfd = struct {
     }
 };
 
-/// Zero-cost typestate wrapper representing a `memfd` verified to carry at
+/// Zero-cost nominal typestate representing a `memfd` verified to carry at
 /// least `F_SEAL_SHRINK | F_SEAL_WRITE` (preventing SIGBUS truncation DoS and
 /// concurrent write TOCTOU when mapped read-only).
-pub const SealedMemfd = struct {
-    fd: i32,
+///
+/// Defined as an open `enum(i32)` so direct struct-literal construction
+/// (`SealedMemfd{ .fd = x }`) and in-place field mutation (`s.fd = bad`) are
+/// rejected at compile time. This enforces nominal typestate against accidental
+/// misuse; explicit `@enumFromInt`/`@bitCast` conversions remain statically
+/// greppable.
+pub const SealedMemfd = enum(i32) {
+    _,
 
     /// Verifies that `unsealed` carries `F_SEAL_SHRINK | F_SEAL_WRITE` via
     /// Linux `fcntl(fd, F_GET_SEALS)` and promotes it to `SealedMemfd`.
@@ -304,11 +427,11 @@ pub const SealedMemfd = struct {
         if ((rc & REQUIRED_MEMFD_SEALS) != REQUIRED_MEMFD_SEALS) {
             return error.Unsealed;
         }
-        return .{ .fd = fd };
+        return @enumFromInt(fd);
     }
 
     pub fn rawFd(self: SealedMemfd) i32 {
-        return self.fd;
+        return @intFromEnum(self);
     }
 };
 
@@ -320,6 +443,9 @@ pub fn verifySealed(unsealed: UnsealedMemfd) MemfdSealError!SealedMemfd {
 comptime {
     assertNoPointers(UnsealedMemfd);
     assertNoPointers(SealedMemfd);
+    if (@typeInfo(SealedMemfd) != .@"enum") {
+        @compileError("SealedMemfd must be an open enum(i32) typestate");
+    }
     if (@sizeOf(UnsealedMemfd) != @sizeOf(i32)) {
         @compileError("UnsealedMemfd must be zero-cost (same size as i32)");
     }
@@ -429,6 +555,40 @@ test "assertPod and isPod for wire/IPC structs" {
     try std.testing.expect(!isPod(void));
 }
 
+test "hasSafeScratchArgs and assertSafeScratchArgs reject out-pointer escapes and arena handles" {
+    const StructWithSlice = struct { data: []const u8 };
+    const StructWithOutPtr = struct { out: *[]u8 };
+    const PureValue = struct { a: u32, b: u64 };
+
+    comptime {
+        assertSafeScratchArgs(struct {});
+        assertSafeScratchArgs(struct { usize });
+        assertSafeScratchArgs(struct { []const u8 });
+        assertSafeScratchArgs(struct { *u64 });
+        assertSafeScratchArgs(struct { []u8 });
+        assertSafeScratchArgs(struct { []const u8, *u64, *PureValue });
+        assertSafeScratchArgs(struct { *const StructWithSlice });
+    }
+
+    try std.testing.expect(hasSafeScratchArgs(struct { []const u8 }));
+    try std.testing.expect(hasSafeScratchArgs(struct { *u64 }));
+    try std.testing.expect(hasSafeScratchArgs(struct { []const u8, *u64 }));
+
+    // Mutable out-pointers that can smuggle arena-allocated slices/pointers out
+    try std.testing.expect(!hasSafeScratchArgs(struct { *[]u8 }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *[]const u8 }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { **u8 }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *StructWithSlice }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { ?*[]u8 }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { StructWithOutPtr }));
+
+    // Allocator / ArenaAllocator handles that could trigger nested resets or escapes
+    try std.testing.expect(!hasSafeScratchArgs(struct { std.mem.Allocator }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *std.mem.Allocator }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *std.heap.ArenaAllocator }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *const std.heap.ArenaAllocator }));
+}
+
 test "assertNoEscapeReturn and withScratch arena reset" {
     const helpers = struct {
         const Summary = struct {
@@ -444,6 +604,14 @@ test "assertNoEscapeReturn and withScratch arena reset" {
                 sum += slot.*;
             }
             return .{ .count = buf.len, .checksum = sum };
+        }
+
+        fn hashIntoOut(alloc: std.mem.Allocator, input: []const u8, out_sum: *u64) !usize {
+            const tmp = try alloc.dupe(u8, input);
+            var acc: u64 = 0;
+            for (tmp) |b| acc += b;
+            out_sum.* = acc;
+            return tmp.len;
         }
 
         fn failingScratch(alloc: std.mem.Allocator, should_fail: bool) !u32 {
@@ -463,6 +631,7 @@ test "assertNoEscapeReturn and withScratch arena reset" {
 
     comptime {
         assertNoEscapeReturn(helpers.sumScratch);
+        assertNoEscapeReturn(helpers.hashIntoOut);
         assertNoEscapeReturn(helpers.failingScratch);
     }
     try std.testing.expect(!hasEscapeReturn(helpers.sumScratch));
@@ -483,12 +652,19 @@ test "assertNoEscapeReturn and withScratch arena reset" {
         try std.testing.expectEqual(@as(u64, 5050), res.checksum);
     }
 
+    // Passing `[]const u8` and mutable `*u64` (pointer-free child) is permitted.
+    var out_sum: u64 = 0;
+    const hashed_len = try withScratch(&arena, helpers.hashIntoOut, .{ @as([]const u8, "hajr"), &out_sum });
+    try std.testing.expectEqual(@as(usize, 4), hashed_len);
+    try std.testing.expectEqual(@as(u64, 'h' + 'a' + 'j' + 'r'), out_sum);
+
     // Error path must also reset the arena cleanly without leaking backing memory.
     for (0..32) |_| {
         try std.testing.expectError(error.OutOfMemory, withScratch(&arena, helpers.failingScratch, .{true}));
     }
 
-    // Subsequent reuse succeeds with retained capacity.
+    // Subsequent reuse succeeds with retained capacity and cleared re-entrancy state.
+    try std.testing.expect(!isArenaActive(&arena));
     const second = try withScratch(&arena, helpers.failingScratch, .{false});
     try std.testing.expectEqual(@as(u32, 42), second);
 }
@@ -524,6 +700,15 @@ test "Handle nominal distinctness, POD layout, and generational semantics" {
 }
 
 test "UnsealedMemfd and SealedMemfd typestate enforcement" {
+    comptime {
+        const info = @typeInfo(SealedMemfd);
+        if (info != .@"enum") @compileError("SealedMemfd must be an enum");
+        if (info.@"enum".tag_type != i32) @compileError("SealedMemfd tag_type must be i32");
+        if (info.@"enum".is_exhaustive) @compileError("SealedMemfd must be a non-exhaustive enum");
+        if (@sizeOf(SealedMemfd) != @sizeOf(i32)) @compileError("SealedMemfd must be 4 bytes");
+        assertNoPointers(SealedMemfd);
+    }
+
     try std.testing.expectError(error.InvalidFd, SealedMemfd.verifySealed(UnsealedMemfd.init(-1)));
     try std.testing.expectError(error.InvalidFd, SealedMemfd.fromVerifiedFd(-42));
 
@@ -557,4 +742,5 @@ test "UnsealedMemfd and SealedMemfd typestate enforcement" {
 
     const sealed2 = try SealedMemfd.fromVerifiedFd(fd);
     try std.testing.expectEqual(fd, sealed2.rawFd());
+    try std.testing.expectEqual(sealed, sealed2);
 }
