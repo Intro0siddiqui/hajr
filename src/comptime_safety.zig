@@ -101,17 +101,35 @@ fn podDiagnostic(comptime T: type) ?[]const u8 {
         return msg;
     }
 
-    if (@sizeOf(T) == 0) {
-        return "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)";
-    }
-
     return switch (@typeInfo(T)) {
-        .bool, .int, .float, .@"enum" => null,
-        .array => |arr| podDiagnostic(arr.child),
-        .vector => |vec| podDiagnostic(vec.child),
+        .bool, .int, .float, .@"enum" => if (@sizeOf(T) == 0)
+            "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)"
+        else
+            null,
+        .array => |arr| blk: {
+            if (comptime podDiagnostic(arr.child)) |msg| {
+                break :blk msg;
+            }
+            if (@sizeOf(T) == 0) {
+                break :blk "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)";
+            }
+            break :blk null;
+        },
+        .vector => |vec| blk: {
+            if (comptime podDiagnostic(vec.child)) |msg| {
+                break :blk msg;
+            }
+            if (@sizeOf(T) == 0) {
+                break :blk "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)";
+            }
+            break :blk null;
+        },
         .@"struct" => |st| {
             if (st.layout != .@"extern" and st.layout != .@"packed") {
                 return "struct '" ++ @typeName(T) ++ "' must have extern or packed layout for POD/wire use";
+            }
+            if (@sizeOf(T) == 0) {
+                return "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)";
             }
             inline for (st.fields) |field| {
                 if (comptime podDiagnostic(field.type)) |msg| {
@@ -123,6 +141,9 @@ fn podDiagnostic(comptime T: type) ?[]const u8 {
         .@"union" => |un| {
             if (un.layout != .@"extern" and un.layout != .@"packed") {
                 return "union '" ++ @typeName(T) ++ "' must have extern or packed layout for POD/wire use";
+            }
+            if (@sizeOf(T) == 0) {
+                return "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)";
             }
             inline for (un.fields) |field| {
                 if (comptime podDiagnostic(field.type)) |msg| {
@@ -210,6 +231,9 @@ fn scratchArgDiagnostic(comptime T: type) ?[]const u8 {
             }
             if (!ptr.is_const and comptime hasPointers(ptr.child)) {
                 return "mutable out-pointer '" ++ @typeName(T) ++ "' whose pointee contains pointers is forbidden in scratch args";
+            }
+            if (comptime scratchArgDiagnostic(ptr.child)) |msg| {
+                return "pointee of '" ++ @typeName(T) ++ "': " ++ msg;
             }
             return null;
         },
@@ -553,6 +577,13 @@ test "assertPod and isPod for wire/IPC structs" {
     try std.testing.expect(!isPod(ExternWithPtr));
     try std.testing.expect(!isPod(?u32));
     try std.testing.expect(!isPod(void));
+    // Comptime-only and unsized types must cleanly return false without compiler crashes.
+    try std.testing.expect(!isPod(fn () void));
+    try std.testing.expect(!isPod(comptime_int));
+    try std.testing.expect(!isPod(comptime_float));
+    try std.testing.expect(!isPod(type));
+    try std.testing.expect(!isPod([0]u8));
+    try std.testing.expect(!isPod([4]comptime_int));
 }
 
 test "hasSafeScratchArgs and assertSafeScratchArgs reject out-pointer escapes and arena handles" {
@@ -587,6 +618,21 @@ test "hasSafeScratchArgs and assertSafeScratchArgs reject out-pointer escapes an
     try std.testing.expect(!hasSafeScratchArgs(struct { *std.mem.Allocator }));
     try std.testing.expect(!hasSafeScratchArgs(struct { *std.heap.ArenaAllocator }));
     try std.testing.expect(!hasSafeScratchArgs(struct { *const std.heap.ArenaAllocator }));
+
+    // Const pointer/slice wrappers containing mutable out-pointers or allocator/arena handles must be rejected.
+    const StructWithAlloc = struct { alloc: std.mem.Allocator };
+    const StructWithArenaPtr = struct { arena: *std.heap.ArenaAllocator };
+    try std.testing.expect(!hasSafeScratchArgs(struct { *const StructWithOutPtr }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { []const StructWithOutPtr }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *const *[]u8 }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { []const *[]u8 }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *const StructWithAlloc }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { []const std.mem.Allocator }));
+    try std.testing.expect(!hasSafeScratchArgs(struct { *const StructWithArenaPtr }));
+
+    // Read-only const wrappers with const slices remain allowed.
+    try std.testing.expect(hasSafeScratchArgs(struct { *const StructWithSlice }));
+    try std.testing.expect(hasSafeScratchArgs(struct { []const StructWithSlice }));
 }
 
 test "assertNoEscapeReturn and withScratch arena reset" {

@@ -1,8 +1,8 @@
 //! Hajr Browser Sandbox System - Core Architecture
-//! 
+//!
 //! A hardware-enforced sandboxing system for browser components using
 //! Intel MPK (Memory Protection Keys) or ARM MTE (Memory Tagging Extension).
-//! 
+//!
 //! This provides process-like isolation without OS process boundaries,
 //! achieving sub-microsecond IPC latency with hardware-enforced security.
 
@@ -52,7 +52,7 @@ pub const HardwareProtection = struct {
         /// Software-based isolation fallback (for testing)
         software_fallback,
     };
-    
+
     /// Detect which hardware protection mechanism is available
     pub fn detect() !Mechanism {
         switch (builtin.cpu.arch) {
@@ -69,7 +69,7 @@ pub const HardwareProtection = struct {
             else => return .software_fallback,
         }
     }
-    
+
     /// Hardware key types for different sandbox tiers
     pub const Key = struct {
         value: u32,
@@ -90,7 +90,7 @@ pub const HardwareProtection = struct {
 // ============================================================================
 
 /// Sequence-validated atomic ring buffer for inter-sandbox communication
-/// 
+///
 /// This ring buffer provides:
 /// - Lock-free single-producer-single-consumer semantics
 /// - Monotonically increasing sequence validation
@@ -100,10 +100,10 @@ pub const RingConfig = struct {
     /// Ring buffer size (must be power of 2 for efficient modulo)
     pub const DEFAULT_SIZE: usize = 4096; // 4KB - cache line aligned
     pub const MAX_SIZE: usize = 1024 * 1024; // 1MB maximum
-    
+
     /// Metadata region size
     pub const METADATA_SIZE: usize = 192; // 3 cache lines (64 * 3) for the struct
-    
+
     /// Total allocation size including metadata
     pub fn totalSize(size: usize) usize {
         return METADATA_SIZE + size;
@@ -124,13 +124,18 @@ pub const RingMetadata = extern struct {
     sequence: std.atomic.Value(u64),
     /// Poison bit (set atomically on fault)
     poison_bit: std.atomic.Value(bool),
+    /// Explicit padding between 1-byte poison_bit and 4-byte aligned poison_cause
+    _pad_poison: [3]u8 = .{0} ** 3,
     /// Poison cause
     poison_cause: std.atomic.Value(u32),
-    /// Padding to fill 64 bytes (8 + 1 + 4 + 51 = 64)
-    _pad3: [51]u8 = [1]u8{0} ** 51,
+    /// Padding to fill 64 bytes (8 + 1 + 3 + 4 + 48 = 64)
+    _pad3: [48]u8 = .{0} ** 48,
 };
 
 comptime {
+    if (@sizeOf(RingMetadata) != RingConfig.METADATA_SIZE) {
+        @compileError("RingMetadata size must equal RingConfig.METADATA_SIZE (192 bytes)");
+    }
     comptime_safety.assertPod(RingMetadata);
     comptime_safety.assertNoPointers(HardwareProtection.Key);
 }
@@ -139,25 +144,25 @@ comptime {
 pub const HardenedRingBuffer = struct {
     /// Memory-mapped ring buffer
     memory: []align(std.heap.page_size_min) u8,
-    
+
     /// Metadata region at the start
     metadata: *RingMetadata,
-    
+
     /// Data region start
     data: [*]u8,
-    
+
     /// Data region size (power of 2)
     size: usize,
-    
+
     /// Hardware protection key for this ring
     protection_key: HardwareProtection.Key,
-    
+
     /// Memory-mapped file descriptor for persistence
     fd: ?posix.fd_t,
-    
+
     /// Memory mapping flags
     flags: u32,
-    
+
     /// Create a new ring buffer
     pub fn create(
         size: usize,
@@ -168,16 +173,16 @@ pub const HardenedRingBuffer = struct {
         if (size == 0 or (size & (size - 1)) != 0) {
             return error.SizeNotPowerOfTwo;
         }
-        
+
         // Cap maximum size
         const actual_size = @min(size, RingConfig.MAX_SIZE);
-        
+
         // Calculate total memory needed
         const total_size = RingConfig.METADATA_SIZE + actual_size;
-        
+
         // Create anonymous memory mapping via OS abstraction
         const memory = try hw.os.memAlloc(total_size);
-        
+
         // Initialize metadata
         const metadata = @as(*RingMetadata, @ptrCast(@alignCast(memory.ptr)));
         metadata.write_index.store(0, .release);
@@ -185,7 +190,7 @@ pub const HardenedRingBuffer = struct {
         metadata.sequence.store(0, .release);
         metadata.poison_bit.store(false, .release);
         metadata.poison_cause.store(0, .release);
-        
+
         return HardenedRingBuffer{
             .memory = memory,
             .metadata = metadata,
@@ -196,73 +201,73 @@ pub const HardenedRingBuffer = struct {
             .flags = 0,
         };
     }
-    
+
     /// Write data to the ring (producer side)
     pub fn write(ring: *HardenedRingBuffer, data: []const u8) !void {
         const meta = ring.metadata;
         const write_idx = meta.write_index.load(.acquire);
         const read_idx = meta.read_index.load(.acquire);
-        
+
         // Calculate available space with monotonic wrap-around
         const used = write_idx -% read_idx;
         const avail = ring.size - used;
-        
+
         if (data.len > avail) {
             return error.RingFull;
         }
-        
+
         // Write with wrap-around handling
         const write_pos = @as(usize, @intCast(write_idx)) & (ring.size - 1);
-        
+
         // Copy first segment
         const first_len = @min(data.len, ring.size - write_pos);
-        @memcpy(ring.data[write_pos..write_pos + first_len], data[0..first_len]);
-        
+        @memcpy(ring.data[write_pos .. write_pos + first_len], data[0..first_len]);
+
         // Copy second segment if wrapped
         if (first_len < data.len) {
-            @memcpy(ring.data[0..data.len - first_len], data[first_len..]);
+            @memcpy(ring.data[0 .. data.len - first_len], data[first_len..]);
         }
-        
+
         // Update write index atomically with wrapping addition
         meta.write_index.store(write_idx +% @as(u64, @intCast(data.len)), .release);
-        
+
         // Increment sequence for validation
         _ = meta.sequence.fetchAdd(1, .acq_rel);
     }
-    
+
     /// Read data from the ring (consumer side)
     pub fn read(ring: *HardenedRingBuffer, buf: []u8) !usize {
         const meta = ring.metadata;
         const write_idx = meta.write_index.load(.acquire);
         const read_idx = meta.read_index.load(.acquire);
-        
+
         // Check for available data with wrapping subtraction
         const avail = write_idx -% read_idx;
         if (avail == 0) {
             return 0;
         }
-        
+
         // Limit read to buffer size
         const to_read = @min(@as(usize, @intCast(avail)), buf.len);
-        
+
         // Read with wrap-around handling
         const read_pos = @as(usize, @intCast(read_idx)) & (ring.size - 1);
-        
+
         // Copy first segment
         const first_len = @min(to_read, ring.size - read_pos);
-        @memcpy(buf[0..first_len], ring.data[read_pos..read_pos + first_len]);
-        
+        @memcpy(buf[0..first_len], ring.data[read_pos .. read_pos + first_len]);
+
         // Copy second segment if wrapped
         if (first_len < to_read) {
-            @memcpy(buf[first_len..to_read], ring.data[0..to_read - first_len]);
+            @memcpy(buf[first_len..to_read], ring.data[0 .. to_read - first_len]);
         }
-        
+
         // Update read index atomically with wrapping addition
         meta.read_index.store(read_idx +% @as(u64, @intCast(to_read)), .release);
-        
+
         return to_read;
     }
-    
+
     /// Destroy the ring buffer and release resources
     pub fn destroy(ring: *HardenedRingBuffer) void {
         hw.os.memFree(ring.memory);
@@ -289,7 +294,7 @@ pub const SandboxTier = enum(u8) {
 
     pub fn getProtectionKey(tier: SandboxTier) HardwareProtection.Key {
         if (tier == .root) return .{ .value = 0, .tier = @intFromEnum(tier), .is_dynamic = false };
-        
+
         // Attempt to allocate/lookup a key dynamically
         if (hw.compartment.global_allocator.alloc()) |token| {
             return .{ .value = token.id, .tier = @intFromEnum(tier), .is_dynamic = true };
@@ -304,7 +309,6 @@ pub const AccessPermission = struct {
     read: bool,
     write: bool,
     execute: bool,
-    
 };
 
 // ============================================================================
@@ -315,29 +319,29 @@ pub const AccessPermission = struct {
 pub const SandboxContext = struct {
     /// Unique identifier for this sandbox
     id: u64,
-    
+
     /// Tier of this sandbox
     tier: SandboxTier,
-    
+
     /// Hardware protection key
     protection_key: HardwareProtection.Key,
-    
+
     /// Memory arenas allocated to this sandbox (pointers to avoid invalidation)
     arenas: std.ArrayListUnmanaged(*Arena),
-    
+
     /// Ring buffers for IPC
     rings_in: std.ArrayListUnmanaged(*HardenedRingBuffer),
     rings_out: std.ArrayListUnmanaged(*HardenedRingBuffer),
-    
+
     /// Thread handle (if using threads)
     thread: ?std.Thread,
-    
+
     /// Allocator used for internal lists
     allocator: std.mem.Allocator,
 
     /// Sandbox state
     state: State,
-    
+
     /// State machine for sandbox lifecycle
     pub const State = enum {
         created,
@@ -346,10 +350,10 @@ pub const SandboxContext = struct {
         faulted,
         terminated,
     };
-    
+
     pub fn init(allocator: std.mem.Allocator, tier: SandboxTier, id: u64) !SandboxContext {
         const key = tier.getProtectionKey();
-        
+
         return SandboxContext{
             .id = id,
             .tier = tier,
@@ -362,7 +366,7 @@ pub const SandboxContext = struct {
             .state = .created,
         };
     }
-    
+
     /// Allocate a protected memory arena for this sandbox
     pub fn allocateArena(ctx: *SandboxContext, size: usize) !*Arena {
         const arena = try ctx.allocator.create(Arena);
@@ -372,7 +376,7 @@ pub const SandboxContext = struct {
         try ctx.arenas.append(ctx.allocator, arena);
         return arena;
     }
-    
+
     /// Add an IPC ring to this sandbox
     pub fn addRing(ctx: *SandboxContext, ring: *HardenedRingBuffer, direction: enum { inbound, outbound }) !void {
         switch (direction) {
@@ -380,38 +384,38 @@ pub const SandboxContext = struct {
             .outbound => try ctx.rings_out.append(ctx.allocator, ring),
         }
     }
-    
+
     /// Transition sandbox to running state
     pub fn start(ctx: *SandboxContext) void {
         ctx.state = .running;
     }
-    
+
     /// Mark sandbox as faulted (hardware protection violation)
     pub fn fault(ctx: *SandboxContext) void {
         ctx.state = .faulted;
     }
-    
+
     /// Terminate sandbox and clean up resources
     pub fn terminate(ctx: *SandboxContext) void {
         ctx.state = .terminated;
-        
+
         // Clean up arenas
         for (ctx.arenas.items) |arena| {
             arena.destroy();
             ctx.allocator.destroy(arena);
         }
         ctx.arenas.deinit(ctx.allocator);
-        
+
         // Note: Rings are owned by the system, not the sandbox
         ctx.rings_in.deinit(ctx.allocator);
         ctx.rings_out.deinit(ctx.allocator);
-        
+
         // Free dynamically allocated key
         if (ctx.protection_key.is_dynamic) {
             hw.compartment.global_allocator.free(.{ .id = ctx.protection_key.value });
             ctx.protection_key.is_dynamic = false;
         }
-        
+
         // Join thread if running
         if (ctx.thread) |thread| {
             thread.join();
@@ -424,26 +428,26 @@ pub const Arena = struct {
     memory: []align(std.heap.page_size_min) u8,
     protection_key: HardwareProtection.Key,
     size: usize,
-    
+
     /// Create a new protected memory arena
     pub fn create(size: usize, protection_key: HardwareProtection.Key) !Arena {
         // Allocate memory via OS abstraction
         const memory = try hw.os.memAlloc(size);
-        
+
         return Arena{
             .memory = memory,
             .protection_key = protection_key,
             .size = size,
         };
     }
-    
+
     /// Apply hardware protection to this arena
     pub fn protect(arena: *Arena, permission: AccessPermission) !void {
         const perm: hw.Permission = if (!permission.read) .none else if (permission.write) .read_write else .read_only;
         try hw.applyProtectionToRegion(arena.memory.ptr, arena.size, arena.protection_key.value);
         hw.setKeyPermission(arena.protection_key.value, perm);
     }
-    
+
     /// Destroy the arena
     pub fn destroy(arena: *Arena) void {
         arena.protection_key.deinit();
@@ -495,7 +499,7 @@ pub const MessageHeader = extern struct {
 pub const Message = struct {
     header: MessageHeader,
     payload: []const u8,
-    
+
     /// Create a new message
     pub fn create(
         msg_type: MessageType,
@@ -506,7 +510,7 @@ pub const Message = struct {
     ) Message {
         const timestamp = hw.posix_io.monotonicTimestamp();
         const length = @as(u32, @intCast(@sizeOf(MessageHeader) + payload.len));
-        
+
         return Message{
             .header = .{
                 .msg_type = @intFromEnum(msg_type),
@@ -515,42 +519,46 @@ pub const Message = struct {
                 .source_id = source_id,
                 .target_id = target_id,
                 .timestamp = timestamp,
-                .checksum = 0, // Would be calculated
+                .checksum = std.hash.crc.Crc32.hash(payload),
             },
             .payload = payload,
         };
     }
-    
+
     /// Serialize message to bytes
     pub fn serialize(msg: Message, buf: []u8) !void {
         if (buf.len < @sizeOf(MessageHeader) + msg.payload.len) {
             return error.BufferTooSmall;
         }
-        
+
         // Copy header
         @memcpy(buf[0..@sizeOf(MessageHeader)], std.mem.asBytes(&msg.header));
-        
+
         // Copy payload
         @memcpy(buf[@sizeOf(MessageHeader)..][0..msg.payload.len], msg.payload);
     }
-    
+
     /// Deserialize message from bytes
     pub fn deserialize(buf: []const u8) !Message {
         if (buf.len < @sizeOf(MessageHeader)) {
             return error.BufferTooSmall;
         }
-        
+
         var header: MessageHeader = undefined;
         @memcpy(std.mem.asBytes(&header), buf[0..@sizeOf(MessageHeader)]);
-        
+
         if (header.length < @sizeOf(MessageHeader) or header.length > buf.len) {
             return error.InvalidMessageLength;
         }
-        
+
         const payload_len = header.length - @sizeOf(MessageHeader);
+        const payload = buf[@sizeOf(MessageHeader)..][0..payload_len];
+        if (header.checksum != std.hash.crc.Crc32.hash(payload)) {
+            return error.ChecksumMismatch;
+        }
         return Message{
             .header = header,
-            .payload = buf[@sizeOf(MessageHeader)..][0..payload_len],
+            .payload = payload,
         };
     }
 };
@@ -563,19 +571,19 @@ pub const Message = struct {
 pub const SandboxManager = struct {
     /// All managed sandboxes
     sandboxes: std.AutoHashMap(u64, *SandboxContext),
-    
+
     /// Ring buffer pool for IPC (pointers to avoid invalidation)
     rings: std.ArrayListUnmanaged(*HardenedRingBuffer),
-    
+
     /// Global sequence counter
     sequence: u64,
 
     /// Allocator
     allocator: std.mem.Allocator,
-    
+
     /// Configuration
     config: Config,
-    
+
     /// Configuration for sandbox system
     pub const Config = struct {
         max_sandboxes: usize = 16,
@@ -583,7 +591,7 @@ pub const SandboxManager = struct {
         enable_hardware_protection: bool = true,
         crash_recovery_enabled: bool = true,
     };
-    
+
     pub fn init(allocator: std.mem.Allocator, config: Config) !SandboxManager {
         return SandboxManager{
             .sandboxes = std.AutoHashMap(u64, *SandboxContext).init(allocator),
@@ -593,33 +601,33 @@ pub const SandboxManager = struct {
             .config = config,
         };
     }
-    
+
     /// Create a new sandbox context
     pub fn createSandbox(manager: *SandboxManager, tier: SandboxTier) !*SandboxContext {
         if (manager.sandboxes.count() >= manager.config.max_sandboxes) {
             return error.TooManySandboxes;
         }
-        
+
         const id = manager.sequence;
         manager.sequence += 1;
-        
+
         var ctx = try manager.allocator.create(SandboxContext);
         errdefer manager.allocator.destroy(ctx);
         ctx.* = try SandboxContext.init(manager.allocator, tier, id);
         errdefer ctx.terminate();
-        
+
         // Create IPC rings for this sandbox
         const ring_in = try manager.createRing(tier, .trusted, .inbound);
         const ring_out = try manager.createRing(.trusted, tier, .outbound);
-        
+
         try ctx.addRing(ring_in, .inbound);
         try ctx.addRing(ring_out, .outbound);
-        
+
         try manager.sandboxes.put(id, ctx);
-        
+
         return ctx;
     }
-    
+
     /// Create a ring buffer for IPC between tiers
     fn createRing(
         manager: *SandboxManager,
@@ -631,7 +639,7 @@ pub const SandboxManager = struct {
             target_tier.getProtectionKey()
         else
             source_tier.getProtectionKey();
-        
+
         const ring = try manager.allocator.create(HardenedRingBuffer);
         errdefer manager.allocator.destroy(ring);
         ring.* = try HardenedRingBuffer.create(
@@ -640,62 +648,62 @@ pub const SandboxManager = struct {
             target_tier,
         );
         errdefer ring.destroy();
-        
+
         try manager.rings.append(manager.allocator, ring);
-        
+
         return ring;
     }
-    
+
     /// Send a message to a sandbox
     pub fn sendMessage(manager: *SandboxManager, target_id: u64, msg: Message) !void {
         const ctx = manager.sandboxes.get(target_id) orelse return error.SandboxNotFound;
-        
+
         const ring = if (ctx.rings_in.items.len > 0)
             ctx.rings_in.items[0]
         else
             return error.NoInboundRing;
-        
+
         // Serialize message
         const total_len = @sizeOf(MessageHeader) + msg.payload.len;
         var buf: [4096]u8 = undefined;
         if (total_len > buf.len) return error.BufferTooSmall;
         try msg.serialize(buf[0..total_len]);
-        
+
         try ring.write(buf[0..total_len]);
     }
-    
+
     /// Receive a message from a sandbox into a caller-provided buffer (prevents dangling stack slice)
     pub fn receiveMessage(manager: *SandboxManager, source_id: u64, out_buf: []u8) !Message {
         const ctx = manager.sandboxes.get(source_id) orelse return error.SandboxNotFound;
-        
+
         const ring = if (ctx.rings_out.items.len > 0)
             ctx.rings_out.items[0]
         else
             return error.NoOutboundRing;
-        
+
         const len = try ring.read(out_buf);
-        
+
         return try Message.deserialize(out_buf[0..len]);
     }
-    
+
     /// Handle sandbox fault and trigger recovery
     pub fn handleFault(manager: *SandboxManager, sandbox_id: u64) !void {
         const ctx = manager.sandboxes.get(sandbox_id) orelse return error.SandboxNotFound;
-        
+
         ctx.fault();
-        
+
         if (manager.config.crash_recovery_enabled) {
             // Terminate and recreate
             ctx.terminate();
-            
+
             // Create new instance
             const new_ctx = try manager.createSandbox(ctx.tier);
             new_ctx.start();
-            
+
             try manager.sandboxes.put(sandbox_id, new_ctx);
         }
     }
-    
+
     /// Shutdown all sandboxes and cleanup
     pub fn shutdown(manager: *SandboxManager) void {
         var it = manager.sandboxes.iterator();
@@ -704,7 +712,7 @@ pub const SandboxManager = struct {
             manager.allocator.destroy(entry.value_ptr.*);
         }
         manager.sandboxes.deinit();
-        
+
         for (manager.rings.items) |ring| {
             if (ring.protection_key.is_dynamic) {
                 hw.compartment.global_allocator.free(.{ .id = ring.protection_key.value });
@@ -716,7 +724,6 @@ pub const SandboxManager = struct {
     }
 };
 
-
 // ============================================================================
 // Tests and Examples
 // ============================================================================
@@ -727,11 +734,11 @@ test "HardenedRingBuffer creation and basic operations" {
     defer {
         ring.destroy();
     }
-    
+
     // Test write
     const data = "Hello, World!";
     try ring.write(data);
-    
+
     // Test read
     var buf: [100]u8 = undefined;
     const len = try ring.read(&buf);
@@ -745,11 +752,11 @@ test "SandboxManager create and manage sandboxes" {
         .ring_buffer_size = 1024,
     });
     defer manager.shutdown();
-    
+
     // Create sandboxes at different tiers
     const sandbox1 = try manager.createSandbox(.trusted);
     const sandbox2 = try manager.createSandbox(.untrusted);
-    
+
     try std.testing.expect(manager.sandboxes.count() == 2);
     _ = sandbox1;
     _ = sandbox2;
@@ -758,11 +765,24 @@ test "SandboxManager create and manage sandboxes" {
 test "Message serialization" {
     const payload = "Test payload";
     const msg = Message.create(.execute, 1, 2, @as([]const u8, payload), 42);
-    
+
     var buf: [1024]u8 align(@alignOf(MessageHeader)) = undefined;
     try msg.serialize(&buf);
-    
+
     const deserialized = try Message.deserialize(&buf);
     try std.testing.expectEqual(@as(u32, @intFromEnum(MessageType.execute)), deserialized.header.msg_type);
     try std.testing.expectEqual(@as(u64, 42), deserialized.header.sequence);
+    try std.testing.expectEqual(std.hash.crc.Crc32.hash(payload), deserialized.header.checksum);
+}
+
+test "Message deserialization detects payload tampering" {
+    const payload = "Integrity checked payload";
+    const msg = Message.create(.execute, 1, 2, payload, 99);
+
+    var buf: [256]u8 align(@alignOf(MessageHeader)) = undefined;
+    try msg.serialize(&buf);
+
+    // Flip a bit inside the serialized payload and verify CRC32 validation fails.
+    buf[@sizeOf(MessageHeader)] ^= 0xFF;
+    try std.testing.expectError(error.ChecksumMismatch, Message.deserialize(&buf));
 }

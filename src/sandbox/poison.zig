@@ -1,5 +1,5 @@
 //! Hajr Poison Protocol Implementation
-//! 
+//!
 //! Integrates ring buffer poison bits with Tier 0 Observer for
 //! fail-fast crash-only recovery. Any hardware fault or sequence
 //! anomaly triggers immediate sandbox termination.
@@ -92,33 +92,32 @@ pub fn getRingPoisonCause(ring: *const PoisonableRingMetadata) PoisonCause {
 // ============================================================================
 
 /// Tier 0 Observer for monitoring and killing compromised sandboxes
-/// 
+///
 /// This is the critical security component that:
 /// 1. Monitors all sandbox rings for poison bits
 /// 2. Kills compromised JavaScriptCore threads
 /// 3. Unmaps compromised memory
 /// 4. Triggers sandbox rotation
-
 pub const Tier0Observer = struct {
     /// Observable rings and their associated sandboxes
     observables: std.ArrayListUnmanaged(*ObservableRing),
-    
+
     /// Poison event log
     poison_log: std.ArrayListUnmanaged(PoisonRecord),
-    
+
     /// Callback for when a sandbox is poisoned
     on_poison_callback: ?*const fn (sandbox_id: u64, cause: PoisonCause, record: PoisonRecord) void,
-    
+
     /// Configuration
     config: Config,
-    
+
     /// Observer configuration
     pub const Config = struct {
         poll_interval_ns: u64 = 1000, // 1us polling interval
         max_log_entries: usize = 1024,
         enable_kill_on_poison: bool = true,
     };
-    
+
     /// Create observer instance
     pub fn init(config: Config) !*Tier0Observer {
         const observer = try std.heap.page_allocator.create(Tier0Observer);
@@ -128,22 +127,22 @@ pub const Tier0Observer = struct {
             .on_poison_callback = null,
             .config = config,
         };
-        
+
         return observer;
     }
-    
+
     /// Destroy observer
     pub fn destroy(observer: *Tier0Observer) void {
         observer.observables.deinit(std.heap.page_allocator);
         observer.poison_log.deinit(std.heap.page_allocator);
         std.heap.page_allocator.destroy(observer);
     }
-    
+
     /// Register a ring for monitoring
     pub fn registerRing(observer: *Tier0Observer, ring: *ObservableRing) !void {
         try observer.observables.append(std.heap.page_allocator, ring);
     }
-    
+
     /// Unregister a ring
     pub fn unregisterRing(observer: *Tier0Observer, sandbox_id: u64) void {
         for (observer.observables.items, 0..) |ring, i| {
@@ -153,19 +152,18 @@ pub const Tier0Observer = struct {
             }
         }
     }
-    
+
     /// Check all rings for poison
-    /// 
+    ///
     /// This function should be called from the main event loop
     /// or a dedicated monitoring thread. It is lock-free and uses
     /// only atomic operations.
-    /// 
+    ///
     /// Returns list of poisoned sandbox IDs.
-
     pub fn checkAllRings(observer: *Tier0Observer) ![]const u64 {
-        var poisoned = std.ArrayList(u64).init(std.heap.page_allocator);
-        errdefer poisoned.deinit();
-        
+        var poisoned: std.ArrayListUnmanaged(u64) = .empty;
+        errdefer poisoned.deinit(std.heap.page_allocator);
+
         for (observer.observables.items) |ring| {
             if (ring.isPoisoned()) {
                 // Record the poison event
@@ -179,66 +177,64 @@ pub const Tier0Observer = struct {
                     .expected_sequence = ring.expected_sequence,
                     .context = [1]u8{0} ** 64,
                 };
-                
+
                 try observer.poison_log.append(std.heap.page_allocator, record);
-                
+
                 // Limit log size (preserve chronological order)
                 while (observer.poison_log.items.len > observer.config.max_log_entries) {
-                    observer.poison_log.orderedRemove(0);
+                    _ = observer.poison_log.orderedRemove(0);
                 }
-                
+
                 // Trigger kill if enabled
                 if (observer.config.enable_kill_on_poison) {
                     if (observer.on_poison_callback) |callback| {
                         callback(ring.sandbox_id, @enumFromInt(record.cause), record);
                     }
                 }
-                
-                try poisoned.append(ring.sandbox_id);
+
+                try poisoned.append(std.heap.page_allocator, ring.sandbox_id);
             }
         }
-        
-        return poisoned.toOwnedSlice();
+
+        return poisoned.toOwnedSlice(std.heap.page_allocator);
     }
-    
 };
 
 /// Ring that can be observed by Tier 0
 pub const ObservableRing = struct {
     /// Ring metadata pointer
     metadata: *PoisonableRingMetadata,
-    
+
     /// Ring base pointer (for unmapping on poison)
     base: [*]align(std.heap.page_size_min) u8,
-    
+
     /// Ring size
     size: usize,
-    
+
     /// Associated sandbox ID
     sandbox_id: u64,
-    
+
     /// Hardware protection key
     protection_key: u32,
-    
+
     /// Thread handle (for termination)
     thread_handle: ?std.Thread,
-    
+
     /// Expected sequence number (for validation)
     expected_sequence: u64,
-    
+
     /// Memory allocator (for freeing on poison)
     memory: *anyopaque,
-    
+
     /// Check if ring is poisoned
     pub fn isPoisoned(ring: *const ObservableRing) bool {
         return ring.metadata.poison_bit.load(.acquire);
     }
-    
+
     /// Get poison cause
     pub fn getPoisonCause(ring: *const ObservableRing) PoisonCause {
         return @enumFromInt(ring.metadata.poison_cause.load(.acquire));
     }
-    
 };
 
 // ============================================================================
@@ -247,7 +243,13 @@ pub const ObservableRing = struct {
 
 var global_recovery_manager: ?*RecoveryManager = null;
 
-fn hardwareFaultHandler(info: hw.os.FaultInfo) callconv(.C) void {
+/// Wire the active `RecoveryManager` so `hardwareFaultHandler` can locate and
+/// poison the faulting sandbox ring on `SIGSEGV`/`SIGBUS`.
+pub fn setRecoveryManager(rm: ?*RecoveryManager) void {
+    global_recovery_manager = rm;
+}
+
+fn hardwareFaultHandler(info: hw.os.FaultInfo) callconv(.c) void {
     const fault_addr = info.address;
 
     if (global_recovery_manager) |rm| {
@@ -260,39 +262,43 @@ fn hardwareFaultHandler(info: hw.os.FaultInfo) callconv(.C) void {
         }
     }
 
-    std.posix.exit(1);
+    if (comptime builtin.os.tag == .linux) {
+        std.os.linux.exit(1);
+    } else {
+        std.posix._exit(1);
+    }
 }
 
-/// Register the hardware fault handler into the exception pipeline.
-/// Must be called once during initialization.
+/// Register the hardware fault handler into the exception pipeline and install
+/// the OS signal handlers. Must be called once during initialization.
 pub fn init() void {
     hw.exception.registerCallback(hardwareFaultHandler);
+    hw.exception.init();
 }
 
 /// Sandbox recovery manager
-/// 
+///
 /// Handles the complete recovery cycle when a sandbox is poisoned:
 /// 1. Kill the JavaScriptCore thread
 /// 2. Unmap the memory arena
 /// 3. Release hardware keys
 /// 4. Create a new sandbox instance
-
 pub const RecoveryManager = struct {
     /// Observer reference
     observer: *Tier0Observer,
-    
+
     /// Memory unmapping function
     unmapFn: *const fn (base: [*]align(std.heap.page_size_min) u8, size: usize) void,
-    
+
     /// Key release function
     releaseKeyFn: *const fn (key: u32) void,
-    
+
     /// Sandbox factory function
     createSandboxFn: *const fn () anyerror!u64,
-    
+
     /// Active recovery operations
     in_recovery: std.atomic.Value(bool),
-    
+
     /// Create recovery manager
     pub fn init(
         observer: *Tier0Observer,
@@ -310,10 +316,9 @@ pub const RecoveryManager = struct {
     }
 
     /// Execute recovery for a poisoned sandbox
-    /// 
+    ///
     /// This is the crash-only recovery path. There is no graceful
     /// degradation - the sandbox is killed and rotated immediately.
-    
     pub fn recover(recovery: *RecoveryManager, sandbox_id: u64) !u64 {
         // Prevent concurrent recoveries
         while (recovery.in_recovery.load(.acquire)) {
@@ -321,22 +326,22 @@ pub const RecoveryManager = struct {
         }
         recovery.in_recovery.store(true, .release);
         defer recovery.in_recovery.store(false, .release);
-        
+
         // 1. Kill the JavaScriptCore thread
         recovery.killThread(sandbox_id);
-        
+
         // 2. Unmap memory arena
         recovery.unmapMemory(sandbox_id);
-        
+
         // 3. Release hardware key
         recovery.releaseHardwareKey(sandbox_id);
-        
+
         // 4. Create new sandbox
         const new_id = try (recovery.createSandboxFn)();
-        
+
         return new_id;
     }
-    
+
     /// Kill sandbox thread
     fn killThread(recovery: *RecoveryManager, sandbox_id: u64) void {
         for (recovery.observer.observables.items) |ring| {
@@ -348,7 +353,7 @@ pub const RecoveryManager = struct {
             }
         }
     }
-    
+
     /// Unmap sandbox memory
     fn unmapMemory(recovery: *RecoveryManager, sandbox_id: u64) void {
         for (recovery.observer.observables.items) |ring| {
@@ -358,7 +363,7 @@ pub const RecoveryManager = struct {
             }
         }
     }
-    
+
     /// Release hardware protection key
     fn releaseHardwareKey(recovery: *RecoveryManager, sandbox_id: u64) void {
         for (recovery.observer.observables.items) |ring| {
@@ -368,7 +373,7 @@ pub const RecoveryManager = struct {
             }
         }
     }
-    
+
     /// Recovery with panic on failure
     pub fn recoverOrPanic(recovery: *RecoveryManager, sandbox_id: u64) u64 {
         return recovery.recover(sandbox_id) catch |err| {
@@ -396,7 +401,6 @@ pub fn defaultReleaseKey(key: u32) void {
     hw.compartment.global_allocator.free(.{ .id = key });
 }
 
-
 // ============================================================================
 // Integration with RingRouter
 // ============================================================================
@@ -409,7 +413,7 @@ pub const PoisonAwareRouter = struct {
     observer: *Tier0Observer,
     /// Recovery manager
     recovery: *RecoveryManager,
-    
+
     pub fn init(
         handlers: router.BackendHandler,
         config: router.RingRouter.Config,
@@ -423,26 +427,106 @@ pub const PoisonAwareRouter = struct {
             .recovery = recovery,
         };
     }
-    
+
     /// Poll with poison detection and recovery
-    /// 
+    ///
     /// This is the main entry point for the event loop.
     /// It checks for poison bits before polling and triggers
     /// recovery if any are detected.
-    
     pub fn poll(self: *PoisonAwareRouter) usize {
         // First, check all rings for poison (fail-fast)
         const poisoned = self.observer.checkAllRings() catch {
             return self.base.poll();
         };
         defer std.heap.page_allocator.free(poisoned);
-        
+
         // Recover any poisoned sandboxes immediately
         for (poisoned) |sandbox_id| {
             _ = self.recovery.recoverOrPanic(sandbox_id);
         }
-        
+
         // Then poll remaining active rings
         return self.base.poll();
     }
 };
+
+test "Tier0Observer.checkAllRings detects poisoned rings and logs records" {
+    const observer = try Tier0Observer.init(.{
+        .max_log_entries = 16,
+        .enable_kill_on_poison = true,
+    });
+    defer observer.destroy();
+
+    const CallbackState = struct {
+        var called_id: u64 = 0;
+        var called_cause: PoisonCause = .unknown;
+        fn onPoison(sandbox_id: u64, cause: PoisonCause, _: PoisonRecord) void {
+            called_id = sandbox_id;
+            called_cause = cause;
+        }
+    };
+    CallbackState.called_id = 0;
+    CallbackState.called_cause = .unknown;
+    observer.on_poison_callback = CallbackState.onPoison;
+
+    var clean_meta = std.mem.zeroes(PoisonableRingMetadata);
+    var poisoned_meta = std.mem.zeroes(PoisonableRingMetadata);
+    poisoned_meta.sequence.store(7, .release);
+
+    var backing_clean: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = undefined;
+    var backing_poisoned: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = undefined;
+
+    var clean_ring = ObservableRing{
+        .metadata = &clean_meta,
+        .base = &backing_clean,
+        .size = backing_clean.len,
+        .sandbox_id = 10,
+        .protection_key = 1,
+        .thread_handle = null,
+        .expected_sequence = 0,
+        .memory = @ptrCast(&backing_clean),
+    };
+    var poisoned_ring = ObservableRing{
+        .metadata = &poisoned_meta,
+        .base = &backing_poisoned,
+        .size = backing_poisoned.len,
+        .sandbox_id = 42,
+        .protection_key = 2,
+        .thread_handle = null,
+        .expected_sequence = 5,
+        .memory = @ptrCast(&backing_poisoned),
+    };
+
+    try observer.registerRing(&clean_ring);
+    try observer.registerRing(&poisoned_ring);
+
+    // Initially no rings are poisoned.
+    const none = try observer.checkAllRings();
+    defer std.heap.page_allocator.free(none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+
+    // Poison sandbox 42 and verify checkAllRings reports it, logs it, and invokes the callback.
+    poisonRing(&poisoned_meta, .out_of_bounds);
+    const detected = try observer.checkAllRings();
+    defer std.heap.page_allocator.free(detected);
+
+    try std.testing.expectEqual(@as(usize, 1), detected.len);
+    try std.testing.expectEqual(@as(u64, 42), detected[0]);
+    try std.testing.expectEqual(@as(usize, 1), observer.poison_log.items.len);
+    try std.testing.expectEqual(@as(u64, 42), observer.poison_log.items[0].sandbox_id);
+    try std.testing.expectEqual(@as(u64, 7), observer.poison_log.items[0].sequence_at_fault);
+    try std.testing.expectEqual(@as(u64, 42), CallbackState.called_id);
+    try std.testing.expectEqual(PoisonCause.out_of_bounds, CallbackState.called_cause);
+
+    // Verify setRecoveryManager wires and clears the global recovery manager.
+    const dummy_create = struct {
+        fn f() anyerror!u64 {
+            return 99;
+        }
+    }.f;
+    var rm = RecoveryManager.init(observer, defaultUnmap, defaultReleaseKey, dummy_create);
+    setRecoveryManager(&rm);
+    try std.testing.expect(global_recovery_manager == &rm);
+    setRecoveryManager(null);
+    try std.testing.expect(global_recovery_manager == null);
+}
