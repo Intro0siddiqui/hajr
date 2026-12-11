@@ -234,18 +234,20 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
             offset += @intCast(written);
         }
 
-        // Apply read-only seals when supported by the kernel.
+        // Apply read-only seals; fail-fast if sealing fails or is unsupported.
         const seal_rc = linux.syscall3(
             .fcntl,
             @as(usize, @intCast(fd)),
             F_ADD_SEALS,
             ALL_READONLY_SEALS,
         );
-        const sealed = (linux.errno(seal_rc) == .SUCCESS);
+        if (linux.errno(seal_rc) != .SUCCESS) {
+            return error.MemfdUnsealed;
+        }
 
         return .{
             .fd = fd,
-            .sealed = sealed,
+            .sealed = true,
         };
     }
 
@@ -913,11 +915,10 @@ test "OOL spillover: oversized 2 MiB payload memfd + SCM_RIGHTS round-trip" {
         try std.testing.expectEqual(payload_len, msg.data.len);
         try std.testing.expectEqualSlices(u8, payload, msg.data);
 
-        // Verify seals were applied when kernel reported sealing succeeded.
-        if (res.sealed) {
-            const seals = getMemfdSeals(msg.memfd) orelse return error.TestExpectedSeals;
-            try std.testing.expect((seals & linux_ool.ALL_READONLY_SEALS) == linux_ool.ALL_READONLY_SEALS);
-        }
+        // Verify seals were applied.
+        try std.testing.expect(res.sealed);
+        const seals = getMemfdSeals(msg.memfd) orelse return error.TestExpectedSeals;
+        try std.testing.expect((seals & linux_ool.ALL_READONLY_SEALS) == linux_ool.ALL_READONLY_SEALS);
 
         // Idempotent release check.
         msg.release();

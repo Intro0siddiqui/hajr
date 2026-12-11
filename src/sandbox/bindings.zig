@@ -442,7 +442,8 @@ export fn hajr_ring_write(
     const read_idx = meta.read_index.load(.acquire);
 
     const used = write_idx -% read_idx;
-    const avail = ring.size - used;
+    if (used > ring.size) return -3;
+    const avail = ring.size - @as(usize, @intCast(used));
 
     if (length > avail) {
         trace.recordFfi(.ring_full, length, meta.sequence.load(.acquire), ring.key_val, ring.tier_val);
@@ -481,7 +482,9 @@ export fn hajr_ring_read(
     const write_idx = meta.write_index.load(.acquire);
     const read_idx = meta.read_index.load(.acquire);
 
-    const avail = write_idx -% read_idx;
+    const used = write_idx -% read_idx;
+    if (used > ring.size) return -3;
+    const avail = used;
     if (avail == 0) {
         bytes_read.* = 0;
         return 1;
@@ -517,7 +520,9 @@ export fn __zawra_allocate_sandbox(tier: u8) callconv(.c) u32 {
 
 /// Free a sandbox
 export fn __zawra_free_sandbox(id: u32) callconv(.c) void {
-    _ = id;
+    if (id != 0) {
+        hw.compartment.global_allocator.free(.{ .id = id });
+    }
 }
 
 export fn hajr_ring_signal(c_ring: ?*C_HardenedRingBuffer) callconv(.c) i32 {
@@ -1159,7 +1164,7 @@ export fn hajr_ipc_ool_threshold(c_ring: ?*C_HardenedRingBuffer) callconv(.c) us
 ///   0 = ring full (retry later)
 ///  -1 = invalid argument (null ring, null data with length > 0, or missing fd_sock)
 ///  -2 = ring poisoned
-///  -3 = payload exceeds maximum allowed size
+///  -3 = payload exceeds maximum allowed size or corrupt ring indices
 ///  -4 = OS / memfd / SCM_RIGHTS error or unsupported platform
 export fn hajr_ipc_send_with_ool(
     c_ring: ?*C_HardenedRingBuffer,
@@ -1186,7 +1191,7 @@ export fn hajr_ipc_send_with_ool(
             error.RingFull => 0,
             error.RingPoisoned => -2,
             error.InvalidRingSize, error.FdChannelRequired => -1,
-            error.PayloadTooLarge => -3,
+            error.PayloadTooLarge, error.CorruptRingIndices => -3,
             else => -4,
         };
     };
@@ -1206,7 +1211,7 @@ export fn hajr_ipc_send_with_ool(
 ///   0 = ring empty / incomplete frame
 ///  -1 = invalid argument (null ring or null out_msg)
 ///  -2 = ring poisoned
-///  -3 = corrupt frame / invalid magic / invalid flags / size mismatch or overflow
+///  -3 = corrupt frame / corrupt ring indices / unsealed memfd / invalid magic / invalid flags / size mismatch or overflow
 ///  -4 = OS / SCM_RIGHTS / mmap / OOM error or unsupported platform
 export fn hajr_ipc_recv_with_ool(
     c_ring: ?*C_HardenedRingBuffer,
@@ -1233,6 +1238,8 @@ export fn hajr_ipc_recv_with_ool(
         return switch (err) {
             error.RingPoisoned => -2,
             error.InvalidRingSize, error.FdChannelRequired => -1,
+            error.CorruptRingIndices,
+            error.MemfdUnsealed,
             error.InvalidFrameMagic,
             error.InvalidFrameFlags,
             error.InvalidPayloadLength,
@@ -1476,4 +1483,88 @@ test "C-ABI hajr_ring_wait blocks until hajr_ring_signal wakes it" {
 
     try std.testing.expect(ctx.woke.load(.acquire));
     try std.testing.expectEqual(@as(i32, 1), ctx.rc.load(.acquire));
+}
+
+test "C-ABI corrupt ring indices and unsealed memfd return -3" {
+    const ring_size: usize = 4096;
+    const total_size = sandbox.RingConfig.METADATA_SIZE + ring_size;
+    const raw_mem = try std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(64), total_size);
+    defer std.heap.c_allocator.free(raw_mem);
+    @memset(raw_mem, 0);
+
+    const c_ring = hajr_ring_init(raw_mem.ptr, raw_mem.len, ring_size, 0, 0) orelse return error.RingInitFailed;
+    defer hajr_ring_free(c_ring);
+
+    // Corrupt shared-memory indices so used > ring.size.
+    c_ring.metadata_ptr.read_index.store(0, .release);
+    c_ring.metadata_ptr.write_index.store(ring_size + 64, .release);
+
+    const payload = "corrupt-test";
+    var read_buf: [32]u8 = undefined;
+    var bytes_read: usize = 0;
+    var out_msg: C_OolMessage = undefined;
+
+    try std.testing.expectEqual(@as(i32, -3), hajr_ring_write(c_ring, payload.ptr, payload.len));
+    try std.testing.expectEqual(@as(i32, -3), hajr_ring_read(c_ring, &read_buf, read_buf.len, &bytes_read));
+    try std.testing.expectEqual(@as(i32, -3), hajr_ipc_send_with_ool(c_ring, -1, payload.ptr, payload.len));
+    try std.testing.expectEqual(@as(i32, -3), hajr_ipc_recv_with_ool(c_ring, -1, &out_msg));
+
+    // Reset indices and verify unsealed memfd maps to -3 on Linux.
+    c_ring.metadata_ptr.read_index.store(0, .release);
+    c_ring.metadata_ptr.write_index.store(0, .release);
+
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var sv: [2]i32 = .{ -1, -1 };
+        const sp_rc = linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &sv);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(sp_rc));
+        defer _ = std.posix.system.close(sv[0]);
+        defer _ = std.posix.system.close(sv[1]);
+
+        const fd_rc = linux.syscall2(.memfd_create, @intFromPtr("hajr-unsealed"), linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(fd_rc));
+        const unsealed_fd: i32 = @intCast(fd_rc);
+        defer _ = std.posix.system.close(unsealed_fd);
+
+        const body = "unsealed-body-16";
+        _ = linux.syscall2(.ftruncate, @as(usize, @intCast(unsealed_fd)), body.len);
+        _ = std.posix.system.pwrite(unsealed_fd, body.ptr, body.len, 0);
+
+        // Send unsealed_fd via SCM_RIGHTS.
+        var sentinel: [1]u8 = .{'O'};
+        var iov = [_]std.posix.iovec_const{.{ .base = &sentinel, .len = 1 }};
+        const align_mask: usize = @sizeOf(usize) - 1;
+        const cmsg_hdr_aligned: usize = (@sizeOf(linux.cmsghdr) + align_mask) & ~align_mask;
+        const cmsg_len_fd: usize = cmsg_hdr_aligned + @sizeOf(i32);
+        const cmsg_space_fd: usize = cmsg_hdr_aligned + ((@sizeOf(i32) + align_mask) & ~align_mask);
+        var ctrl_buf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = [_]u8{0} ** cmsg_space_fd;
+        const cmsg: *linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
+        cmsg.* = .{
+            .len = cmsg_len_fd,
+            .level = linux.SOL.SOCKET,
+            .type = linux.SCM.RIGHTS,
+        };
+        @memcpy(ctrl_buf[cmsg_hdr_aligned .. cmsg_hdr_aligned + @sizeOf(i32)], std.mem.asBytes(&unsealed_fd));
+        const msg_hdr = linux.msghdr_const{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = 1,
+            .control = &ctrl_buf[0],
+            .controllen = cmsg_space_fd,
+            .flags = 0,
+        };
+        const send_rc = linux.sendmsg(sv[0], &msg_hdr, linux.MSG.NOSIGNAL);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(send_rc));
+
+        // Write corresponding OOL frame header to the ring.
+        const hdr = ool.OolFrameHeader{
+            .magic = ool.FRAME_MAGIC,
+            .flags = ool.FRAME_FLAG_OOL_MEMFD,
+            .payload_len = body.len,
+        };
+        try std.testing.expectEqual(@as(i32, 1), hajr_ring_write(c_ring, std.mem.asBytes(&hdr).ptr, @sizeOf(ool.OolFrameHeader)));
+
+        try std.testing.expectEqual(@as(i32, -3), hajr_ipc_recv_with_ool(c_ring, sv[1], &out_msg));
+    }
 }
