@@ -210,6 +210,9 @@ pub const HardenedRingBuffer = struct {
 
         // Calculate available space with monotonic wrap-around
         const used = write_idx -% read_idx;
+        if (used > ring.size) {
+            return error.CorruptRingIndices;
+        }
         const avail = ring.size - used;
 
         if (data.len > avail) {
@@ -245,6 +248,9 @@ pub const HardenedRingBuffer = struct {
         const avail = write_idx -% read_idx;
         if (avail == 0) {
             return 0;
+        }
+        if (avail > ring.size) {
+            return error.CorruptRingIndices;
         }
 
         // Limit read to buffer size

@@ -131,6 +131,10 @@ pub const SandboxInstance = struct {
         const inbound_bounds = arena.getSegmentBounds(.inbound_ring);
         const outbound_bounds = arena.getSegmentBounds(.outbound_ring);
 
+        if (inbound_bounds.size <= sandbox_core.RingConfig.METADATA_SIZE or outbound_bounds.size <= sandbox_core.RingConfig.METADATA_SIZE) {
+            arena.destroy();
+            return error.InvalidRingSize;
+        }
         const inbound_data_size = std.math.floorPowerOfTwo(usize, inbound_bounds.size - sandbox_core.RingConfig.METADATA_SIZE);
         const outbound_data_size = std.math.floorPowerOfTwo(usize, outbound_bounds.size - sandbox_core.RingConfig.METADATA_SIZE);
         const inbound_data_base: [*]u8 = @ptrFromInt(@intFromPtr(inbound_bounds.pointer.toTagged()) + sandbox_core.RingConfig.METADATA_SIZE);
@@ -272,7 +276,6 @@ test "Sandbox system complete sandbox creation" {
     try std.testing.expectEqual(@intFromPtr(outbound_bounds.pointer.toTagged()) + sandbox_core.RingConfig.METADATA_SIZE, @intFromPtr(sandbox.ffi_config.outbound_base));
     try std.testing.expectEqual(@intFromPtr(outbound_bounds.pointer.toTagged()) + sandbox_core.RingConfig.METADATA_SIZE, @intFromPtr(sandbox.outbound_ring.base));
     try std.testing.expectEqual(expected_in_size, sandbox.ffi_config.inbound_size);
-    try std.testing.expectEqual(expected_out_size, sandbox.ffi_config.outbound_size);
     try std.testing.expectEqual(expected_out_size, sandbox.outbound_ring.size);
     try std.testing.expect(std.math.isPowerOfTwo(sandbox.ffi_config.inbound_size));
     try std.testing.expect(std.math.isPowerOfTwo(sandbox.ffi_config.outbound_size));

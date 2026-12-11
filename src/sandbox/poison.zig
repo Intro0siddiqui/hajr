@@ -263,9 +263,9 @@ fn hardwareFaultHandler(info: hw.os.FaultInfo) callconv(.c) void {
     }
 
     if (comptime builtin.os.tag == .linux) {
-        std.os.linux.exit(1);
+        std.os.linux.exit_group(1);
     } else {
-        std.posix._exit(1);
+        std.c._exit(1);
     }
 }
 
