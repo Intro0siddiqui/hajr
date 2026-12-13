@@ -482,7 +482,16 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 /// Leaf name of the renderer-private cache root created under the profile.
 pub const webprocess_cache_leaf = ".zawra-webprocess-cache";
 const webprocess_xdg_cache_leaf = "zawra-webprocess";
-const webprocess_fallback_cache_dir = "/tmp/zawra-profile/" ++ webprocess_cache_leaf;
+
+fn currentUid() u32 {
+    if (comptime builtin.os.tag == .linux) {
+        return std.os.linux.getuid();
+    } else if (comptime builtin.os.tag == .macos) {
+        return std.c.getuid();
+    } else {
+        return 0;
+    }
+}
 
 fn isAbsolutePath(path: []const u8) bool {
     return path.len > 0 and path[0] == '/';
@@ -502,7 +511,7 @@ fn appendCacheLeaf(out: []u8, base: []const u8, leaf: []const u8) ?[]u8 {
 /// 3. `$XDG_CACHE_HOME` -> `$XDG_CACHE_HOME/zawra-webprocess` (standalone
 ///    hajr use without a browser profile; idempotent if inherited already
 ///    suffixed, e.g. re-resolved inside the sealed WebProcess)
-/// 4. Fallback `/tmp/zawra-profile/.zawra-webprocess-cache`
+/// 4. Fallback `/tmp/zawra-profile-<uid>/.zawra-webprocess-cache`
 ///
 /// Relative base values are ignored (a cwd-relative cache root would make
 /// the Landlock rule below meaningless). Fontconfig places its cache under
@@ -513,6 +522,7 @@ pub fn formatWebProcessCacheDir(
     profile_dir: ?[]const u8,
     home_dir: ?[]const u8,
     xdg_cache_home: ?[]const u8,
+    uid: u32,
 ) ?[]u8 {
     if (profile_dir) |profile| {
         if (isAbsolutePath(profile)) {
@@ -537,7 +547,7 @@ pub fn formatWebProcessCacheDir(
             if (appendCacheLeaf(out, xdg, webprocess_xdg_cache_leaf)) |result| return result;
         }
     }
-    return std.fmt.bufPrint(out, "{s}", .{webprocess_fallback_cache_dir}) catch null;
+    return std.fmt.bufPrint(out, "/tmp/zawra-profile-{d}/{s}", .{ uid, webprocess_cache_leaf }) catch null;
 }
 
 /// Resolve the WebProcess-private cache root from the current environment.
@@ -547,13 +557,15 @@ pub fn resolveWebProcessCacheDir(out: []u8) ?[]u8 {
         getEnvSlice("ZAWRA_PROFILE_DIR") orelse getEnvSlice("ZAWRA_PROFILE"),
         getEnvSlice("HOME"),
         getEnvSlice("XDG_CACHE_HOME"),
+        currentUid(),
     );
 }
 
 /// Create `cache_dir` (including parents) with owner-only `0700` where
-/// created, tighten a pre-existing final component to `0700`, and verify
-/// the final component is a real directory (never a symlink) so a planted
-/// symlink cannot redirect the WebProcess cache into a shared directory.
+/// created, then open the final component with `O_DIRECTORY | O_NOFOLLOW |
+/// O_CLOEXEC`, verify via `statx`/`fstat` on the opened fd that it is a real
+/// directory owned by the current UID, and tighten permissions with `fchmod`
+/// so there is no TOCTOU window for a planted symlink or foreign directory.
 pub fn ensureWebProcessCacheDir(cache_dir: []const u8) !void {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
 
@@ -563,9 +575,39 @@ pub fn ensureWebProcessCacheDir(cache_dir: []const u8) !void {
 
     const dir = std.Io.Dir.cwd();
     _ = try dir.createDirPathStatus(io, cache_dir, .fromMode(0o700));
-    const stat = try dir.statFile(io, cache_dir, .{ .follow_symlinks = false });
-    if (stat.kind != .directory) return error.BadPathName;
-    try dir.setFilePermissions(io, cache_dir, .fromMode(0o700), .{});
+
+    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{cache_dir}) catch return error.NameTooLong;
+
+    const fd = try std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        path_z,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+    defer fileClose(fd);
+
+    if (comptime builtin.os.tag == .linux) {
+        var st: std.os.linux.Statx = undefined;
+        const rc_stat = std.os.linux.statx(
+            fd,
+            "",
+            std.os.linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .MODE = true, .UID = true },
+            &st,
+        );
+        if (std.os.linux.errno(rc_stat) != .SUCCESS) return error.AccessDenied;
+        if ((st.mode & std.posix.S.IFMT) != std.posix.S.IFDIR) return error.BadPathName;
+        if (st.uid != std.os.linux.getuid()) return error.AccessDenied;
+        const rc_chmod = std.os.linux.fchmod(fd, 0o700);
+        if (std.os.linux.errno(rc_chmod) != .SUCCESS) return error.AccessDenied;
+    } else if (comptime builtin.os.tag == .macos) {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.AccessDenied;
+        if ((st.mode & std.posix.S.IFMT) != std.posix.S.IFDIR) return error.BadPathName;
+        if (st.uid != std.c.getuid()) return error.AccessDenied;
+        if (std.c.fchmod(fd, 0o700) != 0) return error.AccessDenied;
+    }
 }
 
 /// Point `XDG_CACHE_HOME` at the renderer-private cache root so Fontconfig
@@ -625,7 +667,7 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
         self.rule_count += 1;
     }
 
-    fn appendAbsolute(self: *@This(), path: []const u8, read: bool, write: bool) void {
+    fn appendAbsolute(self: *@This(), path: []const u8, read: bool, write: bool, no_follow: bool) void {
         if (self.rule_count >= max_rules) return;
         const needed = path.len + 1;
         if (needed > self.path_buf.len - self.path_len) return;
@@ -639,6 +681,7 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
             .path = @ptrCast(&self.path_buf[start]),
             .read = read,
             .write = write,
+            .no_follow = no_follow,
         };
         self.rule_count += 1;
     }
@@ -691,7 +734,7 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
                 // and must not be able to plant them in a directory read by
                 // less-restricted same-user processes.
                 if (webprocess_cache_dir) |cache| {
-                    if (cache.len > 0) self.appendAbsolute(cache, true, true);
+                    if (cache.len > 0) self.appendAbsolute(cache, true, true, true);
                 }
             },
             .network => {
@@ -717,19 +760,18 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
         return self.rules[0..self.rule_count];
     }
 
-    pub fn populate(self: *@This(), process_type: ProcessType) []const landlock.PathRule {
-        var cache_buf: [4096]u8 = undefined;
-        const webprocess_cache_dir: ?[]const u8 = if (process_type == .web)
-            resolveWebProcessCacheDir(&cache_buf)
-        else
-            null;
+    pub fn populate(
+        self: *@This(),
+        process_type: ProcessType,
+        verified_webprocess_cache_dir: ?[]const u8,
+    ) []const landlock.PathRule {
         return self.populateWithEnv(
             process_type,
             getEnvSlice("HOME"),
             getEnvSlice("XDG_RUNTIME_DIR"),
             std.os.linux.getuid(),
             getEnvSlice("ZAWRA_WEBKIT_BUILD_DIR"),
-            webprocess_cache_dir,
+            if (process_type == .web) verified_webprocess_cache_dir else null,
         );
     }
 } else struct {};
@@ -756,11 +798,17 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
     // (which sets the same env pre-exec); best-effort only -- on failure the
     // inherited env is kept and Landlock below still denies the shared
     // ~/.cache. Must run before Landlock/Seccomp and before Fontconfig init.
+    var webprocess_cache_buf: [4096]u8 = undefined;
+    var verified_webprocess_cache_dir: ?[]const u8 = null;
+    if (comptime builtin.os.tag != .linux) {
+        _ = &webprocess_cache_buf;
+        _ = &verified_webprocess_cache_dir;
+    }
     if (process_type == .web) {
         if (comptime (builtin.os.tag == .linux or builtin.os.tag == .macos)) {
-            var cache_buf: [4096]u8 = undefined;
-            if (resolveWebProcessCacheDir(&cache_buf)) |cache_dir| {
+            if (resolveWebProcessCacheDir(&webprocess_cache_buf)) |cache_dir| {
                 if (ensureWebProcessCacheDir(cache_dir)) {
+                    verified_webprocess_cache_dir = cache_dir;
                     if (!setWebProcessCacheEnv(cache_dir)) {
                         std.debug.print("[HAJR-OS] WARNING: failed to set XDG_CACHE_HOME for WebProcess private cache '{s}'\n", .{cache_dir});
                     }
@@ -777,7 +825,7 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
             const landlock = @import("landlock.zig");
 
             var rule_set: LandlockRuleSet = .{};
-            const rules = rule_set.populate(process_type);
+            const rules = rule_set.populate(process_type, verified_webprocess_cache_dir);
 
             // Apply Landlock first so its ruleset creation and restrictions occur before Seccomp BPF filters engage.
             // A kernel without Landlock support must not abort sealing: fall through to Seccomp.
@@ -982,8 +1030,27 @@ test "dynamic landlock rule builder resolves HOME, XDG_RUNTIME_DIR, uid fallback
     try std.testing.expect(hasRule(web_rules, "/home/alice/Documents", true, false));
     try std.testing.expect(hasRule(web_rules, "/home/alice/.zawra", true, true));
     // WebProcess gets RW on its private cache dir only -- never RW on the
-    // shared $HOME/.cache (e.g. ~/.cache/fontconfig).
+    // shared $HOME/.cache (e.g. ~/.cache/fontconfig), and with no_follow=true.
     try std.testing.expect(hasRule(web_rules, "/home/alice/.zawra/profile/.zawra-webprocess-cache", true, true));
+    var found_cache_no_follow = false;
+    for (web_rules) |r| {
+        if (std.mem.eql(u8, std.mem.span(r.path), "/home/alice/.zawra/profile/.zawra-webprocess-cache")) {
+            found_cache_no_follow = r.no_follow;
+        }
+    }
+    try std.testing.expect(found_cache_no_follow);
+
+    // When cache verification fails (null), no WebProcess cache rule is added.
+    var web_unverified_set: LandlockRuleSet = .{};
+    const web_unverified_rules = web_unverified_set.populateWithEnv(
+        .web,
+        "/home/alice/",
+        "/run/user/2042/",
+        2042,
+        null,
+        null,
+    );
+    try std.testing.expect(!hasRule(web_unverified_rules, "/home/alice/.zawra/profile/.zawra-webprocess-cache", true, true));
     for (web_rules) |r| {
         const p = std.mem.span(r.path);
         try std.testing.expect(std.mem.indexOf(u8, p, "/home/intro") == null);
@@ -1015,32 +1082,32 @@ test "formatWebProcessCacheDir precedence, absolute-only, and XDG idempotence" {
     // Profile wins over HOME and XDG.
     try std.testing.expectEqualStrings(
         "/profiles/main/.zawra-webprocess-cache",
-        formatWebProcessCacheDir(&buf, "/profiles/main/", "/home/alice", "/xdg/cache") orelse return error.TestUnexpectedResult,
+        formatWebProcessCacheDir(&buf, "/profiles/main/", "/home/alice", "/xdg/cache", 1000) orelse return error.TestUnexpectedResult,
     );
     // Default profile under HOME (parent browser default).
     try std.testing.expectEqualStrings(
         "/home/alice/.zawra/profile/.zawra-webprocess-cache",
-        formatWebProcessCacheDir(&buf, null, "/home/alice/", "/xdg/cache") orelse return error.TestUnexpectedResult,
+        formatWebProcessCacheDir(&buf, null, "/home/alice/", "/xdg/cache", 1000) orelse return error.TestUnexpectedResult,
     );
     // Standalone hajr: XDG fallback gets the zawra-webprocess leaf.
     try std.testing.expectEqualStrings(
         "/xdg/cache/zawra-webprocess",
-        formatWebProcessCacheDir(&buf, null, null, "/xdg/cache/") orelse return error.TestUnexpectedResult,
+        formatWebProcessCacheDir(&buf, null, null, "/xdg/cache/", 1000) orelse return error.TestUnexpectedResult,
     );
     // Idempotent when re-resolved inside a WebProcess whose inherited
     // XDG_CACHE_HOME was already redirected by spawnCompartment.
     try std.testing.expectEqualStrings(
         "/xdg/cache/zawra-webprocess",
-        formatWebProcessCacheDir(&buf, null, null, "/xdg/cache/zawra-webprocess") orelse return error.TestUnexpectedResult,
+        formatWebProcessCacheDir(&buf, null, null, "/xdg/cache/zawra-webprocess", 1000) orelse return error.TestUnexpectedResult,
     );
-    // Relative bases are ignored; last-resort fallback applies.
+    // Relative bases are ignored; last-resort UID-scoped fallback applies.
     try std.testing.expectEqualStrings(
-        "/tmp/zawra-profile/.zawra-webprocess-cache",
-        formatWebProcessCacheDir(&buf, "relative/profile", "relative/home", "relative/xdg") orelse return error.TestUnexpectedResult,
+        "/tmp/zawra-profile-2042/.zawra-webprocess-cache",
+        formatWebProcessCacheDir(&buf, "relative/profile", "relative/home", "relative/xdg", 2042) orelse return error.TestUnexpectedResult,
     );
     try std.testing.expectEqualStrings(
-        "/tmp/zawra-profile/.zawra-webprocess-cache",
-        formatWebProcessCacheDir(&buf, null, null, null) orelse return error.TestUnexpectedResult,
+        "/tmp/zawra-profile-1000/.zawra-webprocess-cache",
+        formatWebProcessCacheDir(&buf, null, null, null, 1000) orelse return error.TestUnexpectedResult,
     );
 }
 
@@ -1063,4 +1130,39 @@ test "ensureWebProcessCacheDir creates a 0700 real directory" {
     const stat = try std.Io.Dir.cwd().statFile(io, cache_dir, .{ .follow_symlinks = false });
     try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
+}
+
+test "ensureWebProcessCacheDir rejects planted symlink" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded_io.deinit();
+    const io = threaded_io.io();
+
+    var base_buf: [128]u8 = undefined;
+    const base_dir = try std.fmt.bufPrint(&base_buf, "/tmp/hajr-webcache-sym-test-{d}", .{getpid()});
+    var target_buf: [160]u8 = undefined;
+    const target_dir = try std.fmt.bufPrintZ(&target_buf, "{s}/real-target", .{base_dir});
+    var link_buf: [160]u8 = undefined;
+    const link_path = try std.fmt.bufPrintZ(&link_buf, "{s}/.zawra-webprocess-cache", .{base_dir});
+
+    const cwd = std.Io.Dir.cwd();
+    _ = try cwd.createDirPathStatus(io, target_dir, .fromMode(0o755));
+    defer cwd.deleteTree(io, base_dir) catch {};
+
+    const sym_rc = std.os.linux.syscall3(
+        .symlinkat,
+        @intFromPtr(target_dir.ptr),
+        @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
+        @intFromPtr(link_path.ptr),
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(sym_rc));
+
+    if (ensureWebProcessCacheDir(link_path)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+    }
+    const target_stat = try cwd.statFile(io, target_dir, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), target_stat.permissions.toMode() & 0o777);
 }

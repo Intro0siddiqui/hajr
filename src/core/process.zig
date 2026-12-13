@@ -65,7 +65,7 @@ pub fn spawnCompartment(
         // allocations are pre-fork, hence visible in the child after fork
         // (same pattern as path_z/c_argv above); best-effort: on failure the
         // child simply inherits the parent env unchanged.
-        var child_env_entry_z: ?[]u8 = null;
+        var child_env_entry_z: ?[:0]u8 = null;
         defer if (child_env_entry_z) |entry| allocator.free(entry);
         var child_envp: ?[]?[*:0]const u8 = null;
         defer if (child_envp) |e| allocator.free(e);
