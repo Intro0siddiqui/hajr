@@ -401,7 +401,7 @@ const network_process_filter = buildFilter(&[_]u32{
     SYS_LSTAT,                  SYS_STATFS,                 SYS_FSTATFS,                SYS_UNLINK,                  SYS_UNLINKAT,
     SYS_RMDIR,                  SYS_RENAME,                 SYS_RENAMEAT,               SYS_RENAMEAT2,               SYS_MKDIR,
     SYS_MKDIRAT,                SYS_CHMOD,                  SYS_FCHMOD,                 SYS_FCHMODAT,                SYS_FCHOWN,
-    SYS_FCHOWNAT,               SYS_LINK,                   SYS_LINKAT,                 SYS_SYMLINK,                SYS_SYMLINKAT,            SYS_FADVISE64,            SYS_GETXATTR,               SYS_LGETXATTR,              SYS_FGETXATTR,              SYS_UTIMENSAT,              SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,
+    SYS_FCHOWNAT,               SYS_LINK,                   SYS_LINKAT,                 SYS_GETXATTR,               SYS_LGETXATTR,              SYS_FGETXATTR,              SYS_UTIMENSAT,              SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,
     SYS_CLOSE_RANGE,
 
     // IPC / event loop
@@ -517,7 +517,7 @@ const network_process_debug_filter = buildFilterWithAction(&[_]u32{
     SYS_LSTAT,                  SYS_STATFS,                 SYS_FSTATFS,                SYS_UNLINK,                  SYS_UNLINKAT,
     SYS_RMDIR,                  SYS_RENAME,                 SYS_RENAMEAT,               SYS_RENAMEAT2,               SYS_MKDIR,
     SYS_MKDIRAT,                SYS_CHMOD,                  SYS_FCHMOD,                 SYS_FCHMODAT,                SYS_FCHOWN,
-    SYS_FCHOWNAT,               SYS_LINK,                   SYS_LINKAT,                 SYS_SYMLINK,                SYS_SYMLINKAT,            SYS_FADVISE64,            SYS_GETXATTR,               SYS_LGETXATTR,              SYS_FGETXATTR,              SYS_UTIMENSAT,              SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,
+    SYS_FCHOWNAT,               SYS_LINK,                   SYS_LINKAT,                 SYS_GETXATTR,               SYS_LGETXATTR,              SYS_FGETXATTR,              SYS_UTIMENSAT,              SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,
     SYS_CLOSE_RANGE,            SYS_EPOLL_CREATE1,          SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_PIPE,
     SYS_PIPE2,                  SYS_FCNTL,                  SYS_IOCTL,                  SYS_EVENTFD2,                SYS_SOCKETPAIR,
     SYS_POLL,                   SYS_PPOLL,                  SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,       SYS_INOTIFY_RM_WATCH,
