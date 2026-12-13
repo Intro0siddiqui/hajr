@@ -57,6 +57,57 @@ pub fn spawnCompartment(
         // Inherit parent's environment so child gets ZAWRA_HAJR_* vars for IPC bootstrap
         const envp: [*:null]?[*:0]const u8 = @ptrCast(std.c.environ);
 
+        // WebProcess: redirect XDG_CACHE_HOME to a renderer-private cache
+        // root so Fontconfig/Mesa never use the shared ~/.cache/fontconfig
+        // (see hw.os.formatWebProcessCacheDir). Created 0700 pre-fork; only
+        // the child's execve envp is replaced -- the parent's environment is
+        // untouched, so other process kinds keep the shared cache. All
+        // allocations are pre-fork, hence visible in the child after fork
+        // (same pattern as path_z/c_argv above); best-effort: on failure the
+        // child simply inherits the parent env unchanged.
+        var child_env_entry_z: ?[]u8 = null;
+        defer if (child_env_entry_z) |entry| allocator.free(entry);
+        var child_envp: ?[]?[*:0]const u8 = null;
+        defer if (child_envp) |e| allocator.free(e);
+        if (std.mem.indexOf(u8, path, "WebProcess") != null) {
+            var cache_buf: [4096]u8 = undefined;
+            if (hw.os.resolveWebProcessCacheDir(&cache_buf)) |cache_dir| {
+                const cache_ok = blk: {
+                    hw.os.ensureWebProcessCacheDir(cache_dir) catch |err| {
+                        std.debug.print("[HAJR-SPAWN] WARNING: failed to create WebProcess private cache '{s}': {}\n", .{ cache_dir, err });
+                        break :blk false;
+                    };
+                    break :blk true;
+                };
+                if (cache_ok) {
+                    var entry_buf: [4128]u8 = undefined;
+                    if (std.fmt.bufPrintZ(&entry_buf, "XDG_CACHE_HOME={s}", .{cache_dir})) |entry_slice| {
+                        if (allocator.dupeZ(u8, entry_slice)) |entry_z| {
+                            child_env_entry_z = entry_z;
+                            var env_count: usize = 0;
+                            while (envp[env_count] != null) env_count += 1;
+                            if (allocator.alloc(?[*:0]const u8, env_count + 2)) |new_envp| {
+                                var out_idx: usize = 0;
+                                var in_idx: usize = 0;
+                                while (in_idx < env_count) : (in_idx += 1) {
+                                    const env_ptr = envp[in_idx].?;
+                                    const entry = std.mem.span(env_ptr);
+                                    if (std.mem.startsWith(u8, entry, "XDG_CACHE_HOME=")) continue;
+                                    new_envp[out_idx] = env_ptr;
+                                    out_idx += 1;
+                                }
+                                new_envp[out_idx] = entry_z.ptr;
+                                new_envp[out_idx + 1] = null;
+                                child_envp = new_envp;
+                            } else |_| {}
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
+        }
+        var exec_envp: [*:null]?[*:0]const u8 = envp;
+        if (child_envp) |e| exec_envp = @ptrCast(e.ptr);
+
         // Create status pipe for PID 1 supervisor to report child exit status to UI process
         var status_pipe: [2]i32 = [_]i32{ -1, -1 };
         const res_pipe = std.os.linux.pipe2(&status_pipe, .{ .CLOEXEC = true });
@@ -329,8 +380,9 @@ pub fn spawnCompartment(
                 }
             }
 
-            // 4. Exec the process (with inherited environment)
-            const res_exec = std.os.linux.syscall3(.execve, @intFromPtr(path_z.ptr), @intFromPtr(c_argv.ptr), @intFromPtr(envp));
+            // 4. Exec the process (with inherited environment, except the
+            //    WebProcess-only XDG_CACHE_HOME override built pre-fork)
+            const res_exec = std.os.linux.syscall3(.execve, @intFromPtr(path_z.ptr), @intFromPtr(c_argv.ptr), @intFromPtr(exec_envp));
             const exec_err = std.os.linux.errno(res_exec);
             var err_buf: [128]u8 = undefined;
             const err_str = std.fmt.bufPrint(&err_buf, "[HAJR-CHILD] FATAL: execve '{s}' failed, errno={s}\n", .{ path, @tagName(exec_err) }) catch "execve failed\n";
