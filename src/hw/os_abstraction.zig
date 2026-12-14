@@ -561,32 +561,7 @@ pub fn resolveWebProcessCacheDir(out: []u8) ?[]u8 {
     );
 }
 
-/// Create `cache_dir` (including parents) with owner-only `0700` where
-/// created, then open the final component with `O_DIRECTORY | O_NOFOLLOW |
-/// O_CLOEXEC`, verify via `statx`/`fstat` on the opened fd that it is a real
-/// directory owned by the current UID, and tighten permissions with `fchmod`
-/// so there is no TOCTOU window for a planted symlink or foreign directory.
-pub fn ensureWebProcessCacheDir(cache_dir: []const u8) !void {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
-
-    var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
-    defer threaded_io.deinit();
-    const io = threaded_io.io();
-
-    const dir = std.Io.Dir.cwd();
-    _ = try dir.createDirPathStatus(io, cache_dir, .fromMode(0o700));
-
-    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{cache_dir}) catch return error.NameTooLong;
-
-    const fd = try std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        path_z,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    );
-    defer fileClose(fd);
-
+fn verifyAndTightenDirFd(fd: OsHandle, expected_uid: u32) !void {
     if (comptime builtin.os.tag == .linux) {
         var st: std.os.linux.Statx = undefined;
         const rc_stat = std.os.linux.statx(
@@ -598,16 +573,164 @@ pub fn ensureWebProcessCacheDir(cache_dir: []const u8) !void {
         );
         if (std.os.linux.errno(rc_stat) != .SUCCESS) return error.AccessDenied;
         if ((st.mode & std.posix.S.IFMT) != std.posix.S.IFDIR) return error.BadPathName;
-        if (st.uid != std.os.linux.getuid()) return error.AccessDenied;
+        if (st.uid != expected_uid) return error.AccessDenied;
         const rc_chmod = std.os.linux.fchmod(fd, 0o700);
         if (std.os.linux.errno(rc_chmod) != .SUCCESS) return error.AccessDenied;
     } else if (comptime builtin.os.tag == .macos) {
         var st: std.c.Stat = undefined;
         if (std.c.fstat(fd, &st) != 0) return error.AccessDenied;
         if ((st.mode & std.posix.S.IFMT) != std.posix.S.IFDIR) return error.BadPathName;
-        if (st.uid != std.c.getuid()) return error.AccessDenied;
+        if (st.uid != expected_uid) return error.AccessDenied;
         if (std.c.fchmod(fd, 0o700) != 0) return error.AccessDenied;
+    } else {
+        return error.UnsupportedPlatform;
     }
+}
+
+fn mkdirAt0700(dir_fd: OsHandle, name_z: [*:0]const u8) !void {
+    if (comptime builtin.os.tag == .linux) {
+        const rc = std.os.linux.mkdirat(dir_fd, name_z, 0o700);
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS and err != .EXIST) {
+            return switch (err) {
+                .ACCES, .PERM => error.AccessDenied,
+                .NOTDIR => error.NotDir,
+                .LOOP => error.SymLinkLoop,
+                .NAMETOOLONG => error.NameTooLong,
+                .NOENT => error.FileNotFound,
+                else => error.AccessDenied,
+            };
+        }
+    } else if (comptime builtin.os.tag == .macos) {
+        if (std.c.mkdirat(dir_fd, name_z, 0o700) != 0) {
+            const err = std.posix.errno(-1);
+            if (err != .EXIST) {
+                return switch (err) {
+                    .ACCES, .PERM => error.AccessDenied,
+                    .NOTDIR => error.NotDir,
+                    .LOOP => error.SymLinkLoop,
+                    .NAMETOOLONG => error.NameTooLong,
+                    .NOENT => error.FileNotFound,
+                    else => error.AccessDenied,
+                };
+            }
+        }
+    } else {
+        return error.UnsupportedPlatform;
+    }
+}
+
+fn createAndOpenChildDirNoFollow(parent_fd: OsHandle, name: []const u8, expected_uid: u32) !OsHandle {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.indexOfScalar(u8, name, '/') != null) {
+        return error.BadPathName;
+    }
+    var name_buf: [std.posix.NAME_MAX + 1]u8 = undefined;
+    const name_z = std.fmt.bufPrintZ(&name_buf, "{s}", .{name}) catch return error.NameTooLong;
+
+    try mkdirAt0700(parent_fd, name_z);
+
+    const child_fd = try std.posix.openatZ(
+        parent_fd,
+        name_z,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+    errdefer fileClose(child_fd);
+
+    try verifyAndTightenDirFd(child_fd, expected_uid);
+    return child_fd;
+}
+
+/// Create/verify `cache_dir` and its profile parent directory without following
+/// symlinks, returning the verified `O_CLOEXEC` directory fd for `cache_dir`.
+///
+/// - For paths under `/tmp/`, walks every component beneath `/tmp` via
+///   `mkdirat` + `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`,
+///   verifying `S_ISDIR` and `st.uid == getuid()` and enforcing `fchmod(0o700)`
+///   at each step so a pre-created symlink or attacker-owned `0777` parent in
+///   world-writable `/tmp` is rejected or tightened before traversing into the
+///   leaf.
+/// - For non-`/tmp` paths, ensures ancestors up to the grandparent exist, then
+///   opens/verifies the immediate parent directory with `O_NOFOLLOW` +
+///   `S_ISDIR` + `st.uid == getuid()` + `fchmod(0o700)`.
+/// - Creates and opens the final leaf component relative to the verified
+///   `parent_fd` via `mkdirat` + `openat(..., O_NOFOLLOW)`, verifying `S_ISDIR`,
+///   `st.uid == getuid()`, and `fchmod(0o700)` on the leaf fd as well.
+///
+/// Callers that need to bind a Landlock rule (e.g. `sealProcess`) can pass the
+/// returned fd directly via `landlock.PathRule.fd`, eliminating any reopen
+/// TOCTOU window.
+pub fn openVerifiedWebProcessCacheDir(cache_dir: []const u8) !OsHandle {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.UnsupportedPlatform;
+    if (!isAbsolutePath(cache_dir)) return error.BadPathName;
+
+    const trimmed = std.mem.trimEnd(u8, cache_dir, "/");
+    const last_slash = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return error.BadPathName;
+    const parent_path = trimmed[0..last_slash];
+    const leaf = trimmed[last_slash + 1 ..];
+    if (parent_path.len == 0 or leaf.len == 0) return error.BadPathName;
+
+    const uid = currentUid();
+
+    const parent_fd: OsHandle = if (std.mem.startsWith(u8, trimmed, "/tmp/")) blk: {
+        // Under world-writable /tmp, step through every component beneath /tmp
+        // with O_NOFOLLOW, verifying ownership and tightening mode to 0700.
+        var cur_fd = try std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            "/tmp",
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+            0,
+        );
+        errdefer fileClose(cur_fd);
+
+        const after_tmp = parent_path["/tmp".len..];
+        var it = std.mem.tokenizeScalar(u8, after_tmp, '/');
+        var stepped = false;
+        while (it.next()) |comp| {
+            const next_fd = try createAndOpenChildDirNoFollow(cur_fd, comp, uid);
+            fileClose(cur_fd);
+            cur_fd = next_fd;
+            stepped = true;
+        }
+        // Refuse to use /tmp itself directly as the private profile parent dir.
+        if (!stepped) return error.AccessDenied;
+        break :blk cur_fd;
+    } else blk: {
+        const parent_slash = std.mem.lastIndexOfScalar(u8, parent_path, '/') orelse return error.BadPathName;
+        const grandparent_path = if (parent_slash == 0) "/" else parent_path[0..parent_slash];
+        const parent_name = parent_path[parent_slash + 1 ..];
+        if (parent_name.len == 0) return error.BadPathName;
+
+        if (!std.mem.eql(u8, grandparent_path, "/")) {
+            var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+            defer threaded_io.deinit();
+            const io = threaded_io.io();
+            _ = try std.Io.Dir.cwd().createDirPathStatus(io, grandparent_path, .fromMode(0o700));
+        }
+
+        var gp_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const gp_z = std.fmt.bufPrintZ(&gp_buf, "{s}", .{grandparent_path}) catch return error.NameTooLong;
+        const gp_fd = try std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            gp_z,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+            0,
+        );
+        defer fileClose(gp_fd);
+
+        break :blk try createAndOpenChildDirNoFollow(gp_fd, parent_name, uid);
+    };
+    defer fileClose(parent_fd);
+
+    return try createAndOpenChildDirNoFollow(parent_fd, leaf, uid);
+}
+
+/// Create `cache_dir` (including its profile parent) with owner-only `0700`
+/// permissions, verifying both parent and leaf via `O_NOFOLLOW` + `statx`/`fstat`
+/// ownership checks and closing the verified fd.
+pub fn ensureWebProcessCacheDir(cache_dir: []const u8) !void {
+    const fd = try openVerifiedWebProcessCacheDir(cache_dir);
+    fileClose(fd);
 }
 
 /// Point `XDG_CACHE_HOME` at the renderer-private cache root so Fontconfig
@@ -667,7 +790,7 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
         self.rule_count += 1;
     }
 
-    fn appendAbsolute(self: *@This(), path: []const u8, read: bool, write: bool, no_follow: bool) void {
+    fn appendAbsoluteWithFd(self: *@This(), path: []const u8, read: bool, write: bool, no_follow: bool, fd: ?i32) void {
         if (self.rule_count >= max_rules) return;
         const needed = path.len + 1;
         if (needed > self.path_buf.len - self.path_len) return;
@@ -682,8 +805,13 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
             .read = read,
             .write = write,
             .no_follow = no_follow,
+            .fd = fd,
         };
         self.rule_count += 1;
+    }
+
+    fn appendAbsolute(self: *@This(), path: []const u8, read: bool, write: bool, no_follow: bool) void {
+        self.appendAbsoluteWithFd(path, read, write, no_follow, null);
     }
 
     pub fn populateWithEnv(
@@ -694,6 +822,27 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
         uid: u32,
         webkit_build_dir: ?[]const u8,
         webprocess_cache_dir: ?[]const u8,
+    ) []const landlock.PathRule {
+        return self.populateWithEnvAndCacheFd(
+            process_type,
+            home,
+            xdg_runtime_dir,
+            uid,
+            webkit_build_dir,
+            webprocess_cache_dir,
+            null,
+        );
+    }
+
+    pub fn populateWithEnvAndCacheFd(
+        self: *@This(),
+        process_type: ProcessType,
+        home: ?[]const u8,
+        xdg_runtime_dir: ?[]const u8,
+        uid: u32,
+        webkit_build_dir: ?[]const u8,
+        webprocess_cache_dir: ?[]const u8,
+        webprocess_cache_fd: ?i32,
     ) []const landlock.PathRule {
         self.rule_count = 0;
         self.path_len = 0;
@@ -734,7 +883,7 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
                 // and must not be able to plant them in a directory read by
                 // less-restricted same-user processes.
                 if (webprocess_cache_dir) |cache| {
-                    if (cache.len > 0) self.appendAbsolute(cache, true, true, true);
+                    if (cache.len > 0) self.appendAbsoluteWithFd(cache, true, true, true, webprocess_cache_fd);
                 }
             },
             .network => {
@@ -764,14 +913,16 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
         self: *@This(),
         process_type: ProcessType,
         verified_webprocess_cache_dir: ?[]const u8,
+        verified_webprocess_cache_fd: ?i32,
     ) []const landlock.PathRule {
-        return self.populateWithEnv(
+        return self.populateWithEnvAndCacheFd(
             process_type,
             getEnvSlice("HOME"),
             getEnvSlice("XDG_RUNTIME_DIR"),
             std.os.linux.getuid(),
             getEnvSlice("ZAWRA_WEBKIT_BUILD_DIR"),
             if (process_type == .web) verified_webprocess_cache_dir else null,
+            if (process_type == .web) verified_webprocess_cache_fd else null,
         );
     }
 } else struct {};
@@ -800,14 +951,20 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
     // ~/.cache. Must run before Landlock/Seccomp and before Fontconfig init.
     var webprocess_cache_buf: [4096]u8 = undefined;
     var verified_webprocess_cache_dir: ?[]const u8 = null;
+    var verified_webprocess_cache_fd: ?OsHandle = null;
+    defer if (comptime (builtin.os.tag == .linux or builtin.os.tag == .macos)) {
+        if (verified_webprocess_cache_fd) |fd| fileClose(fd);
+    };
     if (comptime builtin.os.tag != .linux) {
         _ = &webprocess_cache_buf;
         _ = &verified_webprocess_cache_dir;
+        _ = &verified_webprocess_cache_fd;
     }
     if (process_type == .web) {
         if (comptime (builtin.os.tag == .linux or builtin.os.tag == .macos)) {
             if (resolveWebProcessCacheDir(&webprocess_cache_buf)) |cache_dir| {
-                if (ensureWebProcessCacheDir(cache_dir)) {
+                if (openVerifiedWebProcessCacheDir(cache_dir)) |fd| {
+                    verified_webprocess_cache_fd = fd;
                     verified_webprocess_cache_dir = cache_dir;
                     if (!setWebProcessCacheEnv(cache_dir)) {
                         std.debug.print("[HAJR-OS] WARNING: failed to set XDG_CACHE_HOME for WebProcess private cache '{s}'\n", .{cache_dir});
@@ -825,7 +982,7 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
             const landlock = @import("landlock.zig");
 
             var rule_set: LandlockRuleSet = .{};
-            const rules = rule_set.populate(process_type, verified_webprocess_cache_dir);
+            const rules = rule_set.populate(process_type, verified_webprocess_cache_dir, verified_webprocess_cache_fd);
 
             // Apply Landlock first so its ruleset creation and restrictions occur before Seccomp BPF filters engage.
             // A kernel without Landlock support must not abort sealing: fall through to Seccomp.
@@ -836,6 +993,13 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
                     return err;
                 },
             };
+
+            // Close the verified cache fd now that Landlock has consumed it so
+            // no extra descriptor remains open after seccomp engages.
+            if (verified_webprocess_cache_fd) |fd| {
+                fileClose(fd);
+                verified_webprocess_cache_fd = null;
+            }
 
             const filter_kind: seccomp.FilterKind = if (debug) switch (process_type) {
                 .web => .web_process_debug,
@@ -1165,4 +1329,109 @@ test "ensureWebProcessCacheDir rejects planted symlink" {
     }
     const target_stat = try cwd.statFile(io, target_dir, .{ .follow_symlinks = false });
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), target_stat.permissions.toMode() & 0o777);
+}
+
+test "ensureWebProcessCacheDir rejects planted parent symlink under /tmp" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded_io.deinit();
+    const io = threaded_io.io();
+
+    const pid = getpid();
+    var target_buf: [160]u8 = undefined;
+    const target_dir = try std.fmt.bufPrintZ(&target_buf, "/tmp/hajr-webcache-parent-target-{d}", .{pid});
+    var link_buf: [160]u8 = undefined;
+    const link_parent = try std.fmt.bufPrintZ(&link_buf, "/tmp/hajr-webcache-parent-link-{d}", .{pid});
+    var cache_buf: [200]u8 = undefined;
+    const cache_path = try std.fmt.bufPrint(&cache_buf, "{s}/.zawra-webprocess-cache", .{link_parent});
+    var escaped_leaf_buf: [200]u8 = undefined;
+    const escaped_leaf = try std.fmt.bufPrint(&escaped_leaf_buf, "{s}/.zawra-webprocess-cache", .{target_dir});
+
+    const cwd = std.Io.Dir.cwd();
+    _ = try cwd.createDirPathStatus(io, target_dir, .fromMode(0o755));
+    defer cwd.deleteTree(io, target_dir) catch {};
+    defer cwd.deleteFile(io, link_parent) catch {};
+
+    const sym_rc = std.os.linux.syscall3(
+        .symlinkat,
+        @intFromPtr(target_dir.ptr),
+        @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
+        @intFromPtr(link_parent.ptr),
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(sym_rc));
+
+    if (ensureWebProcessCacheDir(cache_path)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err == error.NotDir or err == error.SymLinkLoop);
+    }
+
+    // Target directory must remain untouched (permissions preserved, no leaf created inside).
+    const target_stat = try cwd.statFile(io, target_dir, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), target_stat.permissions.toMode() & 0o777);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, escaped_leaf, .{ .follow_symlinks = false }));
+}
+
+test "openVerifiedWebProcessCacheDir tightens permissive parent dir under /tmp to 0700" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded_io.deinit();
+    const io = threaded_io.io();
+
+    const pid = getpid();
+    var parent_buf: [160]u8 = undefined;
+    const parent_dir = try std.fmt.bufPrintZ(&parent_buf, "/tmp/hajr-webcache-perm-{d}", .{pid});
+    var cache_buf: [200]u8 = undefined;
+    const cache_path = try std.fmt.bufPrint(&cache_buf, "{s}/.zawra-webprocess-cache", .{parent_dir});
+
+    const cwd = std.Io.Dir.cwd();
+    _ = try cwd.createDirPathStatus(io, parent_dir, .fromMode(0o755));
+    defer cwd.deleteTree(io, parent_dir) catch {};
+
+    // Deliberately widen parent_dir to 0777 (bypassing umask).
+    const pfd = try std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        parent_dir,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+    const rc_wide = std.os.linux.fchmod(pfd, 0o777);
+    fileClose(pfd);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc_wide));
+
+    const verified_fd = try openVerifiedWebProcessCacheDir(cache_path);
+    defer fileClose(verified_fd);
+    try std.testing.expect(verified_fd >= 0);
+
+    const parent_stat = try cwd.statFile(io, parent_dir, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), parent_stat.permissions.toMode() & 0o777);
+    const leaf_stat = try cwd.statFile(io, cache_path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), leaf_stat.permissions.toMode() & 0o777);
+}
+
+test "LandlockRuleSet binds verified cache fd to WebProcess cache rule" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var web_set: LandlockRuleSet = .{};
+    const web_rules = web_set.populateWithEnvAndCacheFd(
+        .web,
+        "/home/alice",
+        "/run/user/2042",
+        2042,
+        null,
+        "/tmp/zawra-profile-2042/.zawra-webprocess-cache",
+        42,
+    );
+
+    var matched = false;
+    for (web_rules) |r| {
+        if (std.mem.eql(u8, std.mem.span(r.path), "/tmp/zawra-profile-2042/.zawra-webprocess-cache")) {
+            try std.testing.expect(r.read and r.write and r.no_follow);
+            try std.testing.expectEqual(@as(?i32, 42), r.fd);
+            matched = true;
+        }
+    }
+    try std.testing.expect(matched);
 }

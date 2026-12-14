@@ -52,12 +52,25 @@ const write_access_v1 =
 
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
 
+const OpenHow = extern struct {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+};
+
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+
 /// A single path exception for Landlock filtering.
 pub const PathRule = struct {
-    path: [*:0]const u8,
+    path: [*:0]const u8 = "",
     read: bool = false,
     write: bool = false,
     no_follow: bool = false,
+    /// Optional pre-opened, verified file descriptor. When non-null,
+    /// `denyWithExceptions` binds the Landlock rule directly to `fd` without
+    /// reopening `path` (eliminating path-reopen TOCTOU). Ownership remains
+    /// with the caller (not closed by `denyWithExceptions`).
+    fd: ?i32 = null,
 };
 
 /// Query highest supported Landlock ABI version from kernel.
@@ -71,8 +84,227 @@ pub fn getAbiVersion() !u32 {
     return @as(u32, @truncate(compat_res));
 }
 
+fn openComponentNoFollow(dir_fd: i32, comp_z: [*:0]const u8, out_err: *std.os.linux.E) ?i32 {
+    const o_path = @as(u32, @bitCast(std.posix.O{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true }));
+    const fd = std.os.linux.syscall4(
+        .openat,
+        @as(u64, @bitCast(@as(i64, dir_fd))),
+        @intFromPtr(comp_z),
+        @as(u64, o_path),
+        @as(u64, 0),
+    );
+    const err = std.os.linux.errno(fd);
+    if (err == .SUCCESS) {
+        out_err.* = .SUCCESS;
+        return @as(i32, @intCast(fd));
+    }
+
+    if (err == .LOOP or err == .NOENT or err == .NOTDIR or err == .ACCES or err == .NAMETOOLONG) {
+        out_err.* = err;
+        return null;
+    }
+
+    // Fallback: read-only without O_PATH
+    const o_rdonly = @as(u32, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }));
+    const fd_ro = std.os.linux.syscall4(
+        .openat,
+        @as(u64, @bitCast(@as(i64, dir_fd))),
+        @intFromPtr(comp_z),
+        @as(u64, o_rdonly),
+        @as(u64, 0),
+    );
+    const err_ro = std.os.linux.errno(fd_ro);
+    if (err_ro == .SUCCESS) {
+        out_err.* = .SUCCESS;
+        return @as(i32, @intCast(fd_ro));
+    }
+    out_err.* = err_ro;
+    return null;
+}
+
+/// Traverse `path_slice` one component at a time with `O_NOFOLLOW`, rejecting
+/// any intermediate or final symlink with `ELOOP`. Used as fallback when
+/// `openat2(RESOLVE_NO_SYMLINKS)` is unavailable (e.g., kernel < 5.6 or
+/// restricted syscall environments).
+fn openPathNoFollowWalk(path_slice: []const u8, out_err: *std.os.linux.E) ?i32 {
+    if (path_slice.len == 0) {
+        out_err.* = .NOENT;
+        return null;
+    }
+
+    var cur_fd: i32 = std.posix.AT.FDCWD;
+    var owns_cur_fd = false;
+    var rest = path_slice;
+
+    if (path_slice[0] == '/') {
+        const o_root = @as(u32, @bitCast(std.posix.O{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }));
+        var root_res = std.os.linux.syscall4(
+            .openat,
+            @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
+            @intFromPtr("/"),
+            @as(u64, o_root),
+            @as(u64, 0),
+        );
+        if (std.os.linux.errno(root_res) != .SUCCESS) {
+            const o_root_ro = @as(u32, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }));
+            root_res = std.os.linux.syscall4(
+                .openat,
+                @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
+                @intFromPtr("/"),
+                @as(u64, o_root_ro),
+                @as(u64, 0),
+            );
+            const root_err = std.os.linux.errno(root_res);
+            if (root_err != .SUCCESS) {
+                out_err.* = root_err;
+                return null;
+            }
+        }
+        cur_fd = @as(i32, @intCast(root_res));
+        owns_cur_fd = true;
+        rest = std.mem.trimStart(u8, path_slice, "/");
+        if (rest.len == 0) {
+            out_err.* = .SUCCESS;
+            return cur_fd;
+        }
+    }
+
+    var it = std.mem.tokenizeScalar(u8, rest, '/');
+    var comp_buf: [std.posix.NAME_MAX + 1]u8 = undefined;
+    var current_comp = it.next();
+    while (current_comp) |comp| {
+        const next_comp = it.next();
+        const is_last = (next_comp == null);
+
+        if (std.mem.eql(u8, comp, ".")) {
+            current_comp = next_comp;
+            continue;
+        }
+        if (comp.len > std.posix.NAME_MAX) {
+            if (owns_cur_fd) _ = std.os.linux.syscall1(.close, @as(u64, @intCast(cur_fd)));
+            out_err.* = .NAMETOOLONG;
+            return null;
+        }
+
+        @memcpy(comp_buf[0..comp.len], comp);
+        comp_buf[comp.len] = 0;
+        const comp_z: [*:0]const u8 = @ptrCast(&comp_buf[0]);
+
+        var comp_err: std.os.linux.E = .SUCCESS;
+        const next_fd_opt = openComponentNoFollow(cur_fd, comp_z, &comp_err);
+        if (next_fd_opt == null) {
+            if (owns_cur_fd) _ = std.os.linux.syscall1(.close, @as(u64, @intCast(cur_fd)));
+            out_err.* = comp_err;
+            return null;
+        }
+        const next_fd = next_fd_opt.?;
+
+        // O_PATH | O_NOFOLLOW opens a symlink itself rather than failing with ELOOP;
+        // verify via statx on the opened fd that neither intermediate nor leaf components are symlinks.
+        var st: std.os.linux.Statx = undefined;
+        const rc_stat = std.os.linux.statx(
+            next_fd,
+            "",
+            std.os.linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .MODE = true },
+            &st,
+        );
+        const stat_err = std.os.linux.errno(rc_stat);
+        if (stat_err != .SUCCESS) {
+            _ = std.os.linux.syscall1(.close, @as(u64, @intCast(next_fd)));
+            if (owns_cur_fd) _ = std.os.linux.syscall1(.close, @as(u64, @intCast(cur_fd)));
+            out_err.* = stat_err;
+            return null;
+        }
+
+        const ftype = st.mode & std.posix.S.IFMT;
+        if (ftype == std.posix.S.IFLNK) {
+            _ = std.os.linux.syscall1(.close, @as(u64, @intCast(next_fd)));
+            if (owns_cur_fd) _ = std.os.linux.syscall1(.close, @as(u64, @intCast(cur_fd)));
+            out_err.* = .LOOP;
+            return null;
+        }
+        if (!is_last and ftype != std.posix.S.IFDIR) {
+            _ = std.os.linux.syscall1(.close, @as(u64, @intCast(next_fd)));
+            if (owns_cur_fd) _ = std.os.linux.syscall1(.close, @as(u64, @intCast(cur_fd)));
+            out_err.* = .NOTDIR;
+            return null;
+        }
+
+        if (owns_cur_fd) _ = std.os.linux.syscall1(.close, @as(u64, @intCast(cur_fd)));
+        cur_fd = next_fd;
+        owns_cur_fd = true;
+        current_comp = next_comp;
+    }
+
+    if (!owns_cur_fd) {
+        // Path was e.g. "." -> open "." without following symlinks.
+        var dot_err: std.os.linux.E = .SUCCESS;
+        const dot_fd = openComponentNoFollow(std.posix.AT.FDCWD, ".", &dot_err);
+        out_err.* = dot_err;
+        return dot_fd;
+    }
+
+    out_err.* = .SUCCESS;
+    return cur_fd;
+}
+
+fn openPathNoFollowWithErrno(path: [*:0]const u8, out_err: *std.os.linux.E) ?i32 {
+    const o_path = @as(u32, @bitCast(std.posix.O{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true }));
+    var how = OpenHow{
+        .flags = @as(u64, o_path),
+        .mode = 0,
+        .resolve = RESOLVE_NO_SYMLINKS,
+    };
+    const fd = std.os.linux.syscall4(
+        .openat2,
+        @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
+        @intFromPtr(path),
+        @intFromPtr(&how),
+        @sizeOf(OpenHow),
+    );
+    const err = std.os.linux.errno(fd);
+    if (err == .SUCCESS) {
+        const opened_fd: i32 = @intCast(fd);
+        var st: std.os.linux.Statx = undefined;
+        const rc_stat = std.os.linux.statx(
+            opened_fd,
+            "",
+            std.os.linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .MODE = true },
+            &st,
+        );
+        const stat_err = std.os.linux.errno(rc_stat);
+        if (stat_err != .SUCCESS) {
+            _ = std.os.linux.syscall1(.close, @as(u64, @intCast(opened_fd)));
+            out_err.* = stat_err;
+            return null;
+        }
+        if ((st.mode & std.posix.S.IFMT) == std.posix.S.IFLNK) {
+            _ = std.os.linux.syscall1(.close, @as(u64, @intCast(opened_fd)));
+            out_err.* = .LOOP;
+            return null;
+        }
+        out_err.* = .SUCCESS;
+        return opened_fd;
+    }
+
+    // Kernel < 5.6, gVisor, or seccomp-restricted environment without openat2:
+    // fall back to component-by-component O_NOFOLLOW traversal.
+    if (err == .NOSYS or err == .PERM or err == .INVAL or err == .OPNOTSUPP) {
+        return openPathNoFollowWalk(std.mem.span(path), out_err);
+    }
+
+    out_err.* = err;
+    return null;
+}
+
 fn openPathWithErrno(path: [*:0]const u8, no_follow: bool, out_err: *std.os.linux.E) ?i32 {
-    const o_path = @as(u32, @bitCast(std.posix.O{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = no_follow }));
+    if (no_follow) {
+        return openPathNoFollowWithErrno(path, out_err);
+    }
+
+    const o_path = @as(u32, @bitCast(std.posix.O{ .PATH = true, .CLOEXEC = true }));
     const fd = std.os.linux.syscall4(
         .openat,
         @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
@@ -82,36 +314,12 @@ fn openPathWithErrno(path: [*:0]const u8, no_follow: bool, out_err: *std.os.linu
     );
     const err = std.os.linux.errno(fd);
     if (err == .SUCCESS) {
-        const opened_fd: i32 = @intCast(fd);
-        if (no_follow) {
-            // O_PATH | O_NOFOLLOW opens a symlink itself rather than failing with ELOOP;
-            // verify via statx on the opened fd that the target is not a symlink.
-            var st: std.os.linux.Statx = undefined;
-            const rc_stat = std.os.linux.statx(
-                opened_fd,
-                "",
-                std.os.linux.AT.EMPTY_PATH,
-                .{ .TYPE = true, .MODE = true },
-                &st,
-            );
-            const stat_err = std.os.linux.errno(rc_stat);
-            if (stat_err != .SUCCESS) {
-                _ = std.os.linux.syscall1(.close, @as(u64, @intCast(opened_fd)));
-                out_err.* = stat_err;
-                return null;
-            }
-            if ((st.mode & std.posix.S.IFMT) == std.posix.S.IFLNK) {
-                _ = std.os.linux.syscall1(.close, @as(u64, @intCast(opened_fd)));
-                out_err.* = .LOOP;
-                return null;
-            }
-        }
         out_err.* = .SUCCESS;
-        return opened_fd;
+        return @as(i32, @intCast(fd));
     }
 
     // Fallback: read-only without O_PATH
-    const o_rdonly = @as(u32, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = no_follow }));
+    const o_rdonly = @as(u32, @bitCast(std.posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true }));
     const fd_ro = std.os.linux.syscall4(
         .openat,
         @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
@@ -152,7 +360,9 @@ fn createRuleset(handled_access: u64) !i32 {
     return @as(i32, @intCast(fd));
 }
 
-fn addPathRule(ruleset_fd: i32, path_fd: i32, allowed_access: u64) !void {
+/// Attach a `LANDLOCK_RULE_PATH_BENEATH` rule directly to an already-open
+/// file descriptor (avoiding path-reopen TOCTOU). Does not close `path_fd`.
+pub fn addFdRule(ruleset_fd: i32, path_fd: i32, allowed_access: u64) !void {
     const path_attr = landlock_path_beneath_attr{
         .allowed_access = allowed_access,
         .parent_fd = path_fd,
@@ -169,6 +379,10 @@ fn addPathRule(ruleset_fd: i32, path_fd: i32, allowed_access: u64) !void {
     if (std.os.linux.errno(add_res) != .SUCCESS) {
         return error.LandlockRuleFailed;
     }
+}
+
+fn addPathRule(ruleset_fd: i32, path_fd: i32, allowed_access: u64) !void {
+    return addFdRule(ruleset_fd, path_fd, allowed_access);
 }
 
 fn applyRuleset(ruleset_fd: i32) !void {
@@ -231,17 +445,26 @@ pub fn denyWithExceptions(rules: []const PathRule) !void {
     const effective_file_rw = effective_dir_rw & file_access_mask;
 
     for (rules) |rule| {
-        var open_err: std.os.linux.E = .SUCCESS;
-        const maybe_fd = openPathWithErrno(rule.path, rule.no_follow, &open_err);
-        if (maybe_fd == null) {
-            std.debug.print(
-                "[HAJR-LANDLOCK] WARNING: failed to open path '{s}', errno={d} ({s})\n",
-                .{ rule.path, @intFromEnum(open_err), @tagName(open_err) },
-            );
-            continue;
-        }
-        const path_fd = maybe_fd.?;
-        defer _ = std.os.linux.syscall1(.close, @as(u64, @intCast(path_fd)));
+        var owned_fd: ?i32 = null;
+        defer if (owned_fd) |fd| {
+            _ = std.os.linux.syscall1(.close, @as(u64, @intCast(fd)));
+        };
+
+        const path_fd: i32 = if (rule.fd) |provided_fd|
+            provided_fd
+        else blk: {
+            var open_err: std.os.linux.E = .SUCCESS;
+            const maybe_fd = openPathWithErrno(rule.path, rule.no_follow, &open_err);
+            if (maybe_fd == null) {
+                std.debug.print(
+                    "[HAJR-LANDLOCK] WARNING: failed to open path '{s}', errno={d} ({s})\n",
+                    .{ rule.path, @intFromEnum(open_err), @tagName(open_err) },
+                );
+                continue;
+            }
+            owned_fd = maybe_fd.?;
+            break :blk maybe_fd.?;
+        };
 
         var st: std.os.linux.Statx = undefined;
         const rc_stat = std.os.linux.statx(
@@ -264,26 +487,14 @@ pub fn denyWithExceptions(rules: []const PathRule) !void {
         }
 
         if (access != 0) {
-            const path_attr = landlock_path_beneath_attr{
-                .allowed_access = access,
-                .parent_fd = path_fd,
-            };
-
-            const add_res = std.os.linux.syscall4(
-                .landlock_add_rule,
-                @as(u64, @intCast(ruleset_fd)),
-                LANDLOCK_ADD_RULE_PATH_BENEATH,
-                @intFromPtr(&path_attr),
-                @as(u64, 0),
-            );
-            const add_err = std.os.linux.errno(add_res);
-            if (add_err != .SUCCESS) {
+            addFdRule(ruleset_fd, path_fd, access) catch {
                 std.debug.print(
-                    "[HAJR-LANDLOCK] ERROR: addPathRule failed for '{s}' (is_dir={}, access=0x{x}), errno={d} ({s})\n",
-                    .{ rule.path, is_dir, access, @intFromEnum(add_err), @tagName(add_err) },
+                    "[HAJR-LANDLOCK] ERROR: addFdRule failed for '{s}' (fd={d}, is_dir={}, access=0x{x})\n",
+                    .{ rule.path, path_fd, is_dir, access },
                 );
+                _ = std.os.linux.syscall1(.close, @as(u64, @intCast(ruleset_fd)));
                 return error.LandlockRuleFailed;
-            }
+            };
         }
     }
 
@@ -473,6 +684,71 @@ test "openPathWithErrno rejects symlinks with ELOOP when no_follow is true" {
     // Symlink is still allowed when no_follow = false
     var err_follow: std.os.linux.E = .SUCCESS;
     const follow_fd = openPathWithErrno(link_path.ptr, false, &err_follow);
+    try std.testing.expect(follow_fd != null);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, err_follow);
+    _ = std.os.linux.syscall1(.close, @as(u64, @intCast(follow_fd.?)));
+}
+
+test "openPathWithErrno rejects intermediate parent symlink with ELOOP when no_follow is true" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded_io.deinit();
+    const io = threaded_io.io();
+
+    const pid = std.os.linux.getpid();
+    var base_buf: [128]u8 = undefined;
+    const base_dir = try std.fmt.bufPrint(&base_buf, "/tmp/hajr-landlock-parent-sym-{d}", .{pid});
+    var real_parent_buf: [160]u8 = undefined;
+    const real_parent = try std.fmt.bufPrintZ(&real_parent_buf, "{s}/real-parent", .{base_dir});
+    var real_leaf_buf: [192]u8 = undefined;
+    const real_leaf = try std.fmt.bufPrintZ(&real_leaf_buf, "{s}/real-parent/.zawra-webprocess-cache", .{base_dir});
+    var sym_parent_buf: [160]u8 = undefined;
+    const sym_parent = try std.fmt.bufPrintZ(&sym_parent_buf, "{s}/sym-parent", .{base_dir});
+    var sym_leaf_buf: [192]u8 = undefined;
+    const sym_leaf = try std.fmt.bufPrintZ(&sym_leaf_buf, "{s}/sym-parent/.zawra-webprocess-cache", .{base_dir});
+
+    const cwd = std.Io.Dir.cwd();
+    _ = try cwd.createDirPathStatus(io, real_leaf, .fromMode(0o700));
+    defer cwd.deleteTree(io, base_dir) catch {};
+
+    const sym_rc = std.os.linux.syscall3(
+        .symlinkat,
+        @intFromPtr(real_parent.ptr),
+        @as(u64, @bitCast(@as(i64, std.posix.AT.FDCWD))),
+        @intFromPtr(sym_parent.ptr),
+    );
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(sym_rc));
+
+    // Real path with no symlinks succeeds with no_follow = true
+    var err_real: std.os.linux.E = .SUCCESS;
+    const real_fd = openPathWithErrno(real_leaf.ptr, true, &err_real);
+    try std.testing.expect(real_fd != null);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, err_real);
+    _ = std.os.linux.syscall1(.close, @as(u64, @intCast(real_fd.?)));
+
+    // Intermediate parent symlink is rejected with ELOOP via openPathWithErrno
+    var err_sym: std.os.linux.E = .SUCCESS;
+    const sym_fd = openPathWithErrno(sym_leaf.ptr, true, &err_sym);
+    try std.testing.expect(sym_fd == null);
+    try std.testing.expectEqual(std.os.linux.E.LOOP, err_sym);
+
+    // Fallback component-by-component walk also rejects intermediate parent symlink with ELOOP
+    var err_walk: std.os.linux.E = .SUCCESS;
+    const walk_fd = openPathNoFollowWalk(sym_leaf, &err_walk);
+    try std.testing.expect(walk_fd == null);
+    try std.testing.expectEqual(std.os.linux.E.LOOP, err_walk);
+
+    // Fallback walk succeeds on real non-symlink path
+    var err_walk_ok: std.os.linux.E = .SUCCESS;
+    const walk_ok_fd = openPathNoFollowWalk(real_leaf, &err_walk_ok);
+    try std.testing.expect(walk_ok_fd != null);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, err_walk_ok);
+    _ = std.os.linux.syscall1(.close, @as(u64, @intCast(walk_ok_fd.?)));
+
+    // Following intermediate symlink remains allowed when no_follow = false
+    var err_follow: std.os.linux.E = .SUCCESS;
+    const follow_fd = openPathWithErrno(sym_leaf.ptr, false, &err_follow);
     try std.testing.expect(follow_fd != null);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, err_follow);
     _ = std.os.linux.syscall1(.close, @as(u64, @intCast(follow_fd.?)));
