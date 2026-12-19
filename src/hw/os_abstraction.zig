@@ -233,7 +233,7 @@ pub fn fileRead(handle: OsHandle, buffer: []u8, offset: u64) !u64 {
 
 pub fn fileSeek(handle: OsHandle, offset: i64, origin: SeekOrigin) !u64 {
     if (comptime builtin.os.tag == .windows) {
-        return windows.file_io.fileSeek(handle, offset, @intFromEnum(origin));
+        return windows.file_io.fileSeek(handle, offset, @backingInt(origin));
     } else {
         const whence: c_int = switch (origin) {
             .start => @as(c_int, @intCast(std.posix.SEEK.SET)),
@@ -625,7 +625,7 @@ fn createAndOpenChildDirNoFollow(parent_fd: OsHandle, name: []const u8, expected
         return error.BadPathName;
     }
     var name_buf: [std.posix.NAME_MAX + 1]u8 = undefined;
-    const name_z = std.fmt.bufPrintZ(&name_buf, "{s}", .{name}) catch return error.NameTooLong;
+    const name_z = bufPrintZ(&name_buf, "{s}", .{name}) catch return error.NameTooLong;
 
     try mkdirAt0700(parent_fd, name_z);
 
@@ -709,7 +709,7 @@ pub fn openVerifiedWebProcessCacheDir(cache_dir: []const u8) !OsHandle {
         }
 
         var gp_buf: [std.posix.PATH_MAX]u8 = undefined;
-        const gp_z = std.fmt.bufPrintZ(&gp_buf, "{s}", .{grandparent_path}) catch return error.NameTooLong;
+        const gp_z = bufPrintZ(&gp_buf, "{s}", .{grandparent_path}) catch return error.NameTooLong;
         const gp_fd = try std.posix.openatZ(
             std.posix.AT.FDCWD,
             gp_z,
@@ -741,7 +741,7 @@ pub fn setWebProcessCacheEnv(cache_dir: []const u8) bool {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return false;
 
     var buf: [4096]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&buf, "{s}", .{cache_dir}) catch return false;
+    const z = bufPrintZ(&buf, "{s}", .{cache_dir}) catch return false;
     return setenv("XDG_CACHE_HOME", z, 1) == 0;
 }
 
@@ -1306,9 +1306,9 @@ test "ensureWebProcessCacheDir rejects planted symlink" {
     var base_buf: [128]u8 = undefined;
     const base_dir = try std.fmt.bufPrint(&base_buf, "/tmp/hajr-webcache-sym-test-{d}", .{getpid()});
     var target_buf: [160]u8 = undefined;
-    const target_dir = try std.fmt.bufPrintZ(&target_buf, "{s}/real-target", .{base_dir});
+    const target_dir = try bufPrintZ(&target_buf, "{s}/real-target", .{base_dir});
     var link_buf: [160]u8 = undefined;
-    const link_path = try std.fmt.bufPrintZ(&link_buf, "{s}/.zawra-webprocess-cache", .{base_dir});
+    const link_path = try bufPrintZ(&link_buf, "{s}/.zawra-webprocess-cache", .{base_dir});
 
     const cwd = std.Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, target_dir, .fromMode(0o755));
@@ -1340,9 +1340,9 @@ test "ensureWebProcessCacheDir rejects planted parent symlink under /tmp" {
 
     const pid = getpid();
     var target_buf: [160]u8 = undefined;
-    const target_dir = try std.fmt.bufPrintZ(&target_buf, "/tmp/hajr-webcache-parent-target-{d}", .{pid});
+    const target_dir = try bufPrintZ(&target_buf, "/tmp/hajr-webcache-parent-target-{d}", .{pid});
     var link_buf: [160]u8 = undefined;
-    const link_parent = try std.fmt.bufPrintZ(&link_buf, "/tmp/hajr-webcache-parent-link-{d}", .{pid});
+    const link_parent = try bufPrintZ(&link_buf, "/tmp/hajr-webcache-parent-link-{d}", .{pid});
     var cache_buf: [200]u8 = undefined;
     const cache_path = try std.fmt.bufPrint(&cache_buf, "{s}/.zawra-webprocess-cache", .{link_parent});
     var escaped_leaf_buf: [200]u8 = undefined;
@@ -1382,7 +1382,7 @@ test "openVerifiedWebProcessCacheDir tightens permissive parent dir under /tmp t
 
     const pid = getpid();
     var parent_buf: [160]u8 = undefined;
-    const parent_dir = try std.fmt.bufPrintZ(&parent_buf, "/tmp/hajr-webcache-perm-{d}", .{pid});
+    const parent_dir = try bufPrintZ(&parent_buf, "/tmp/hajr-webcache-perm-{d}", .{pid});
     var cache_buf: [200]u8 = undefined;
     const cache_path = try std.fmt.bufPrint(&cache_buf, "{s}/.zawra-webprocess-cache", .{parent_dir});
 
@@ -1434,4 +1434,12 @@ test "LandlockRuleSet binds verified cache fd to WebProcess cache rule" {
         }
     }
     try std.testing.expect(matched);
+}
+
+/// Zig 0.17 removed `std.fmt.bufPrintZ`; format with a trailing NUL.
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const s = try std.fmt.bufPrint(buf, fmt, args);
+    if (s.len >= buf.len) return error.NoSpaceLeft;
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
 }

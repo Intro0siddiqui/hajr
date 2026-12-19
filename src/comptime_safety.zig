@@ -45,22 +45,23 @@ fn pointerDiagnostic(comptime T: type) ?[]const u8 {
         .vector => |vec| pointerDiagnostic(vec.child),
         .error_union => |eu| pointerDiagnostic(eu.payload),
         .@"struct" => |st| {
-            inline for (st.fields) |field| {
-                if (comptime pointerDiagnostic(field.type)) |msg| {
-                    return "field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (st.field_names, st.field_types) |field_name, field_type| {
+                if (comptime pointerDiagnostic(field_type)) |msg| {
+                    return "field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
         },
         .@"union" => |un| {
-            inline for (un.fields) |field| {
-                if (comptime pointerDiagnostic(field.type)) |msg| {
-                    return "union field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (un.field_names, un.field_types) |field_name, field_type| {
+                if (comptime pointerDiagnostic(field_type)) |msg| {
+                    return "union field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
         },
         .@"opaque" => "opaque type '" ++ @typeName(T) ++ "' is forbidden",
+        .spirv => "spirv type '" ++ @typeName(T) ++ "' is forbidden",
         .frame, .@"anyframe" => "async frame type '" ++ @typeName(T) ++ "' is forbidden",
         .void,
         .bool,
@@ -131,9 +132,9 @@ fn podDiagnostic(comptime T: type) ?[]const u8 {
             if (@sizeOf(T) == 0) {
                 return "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)";
             }
-            inline for (st.fields) |field| {
-                if (comptime podDiagnostic(field.type)) |msg| {
-                    return "field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (st.field_names, st.field_types) |field_name, field_type| {
+                if (comptime podDiagnostic(field_type)) |msg| {
+                    return "field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
@@ -145,9 +146,9 @@ fn podDiagnostic(comptime T: type) ?[]const u8 {
             if (@sizeOf(T) == 0) {
                 return "type '" ++ @typeName(T) ++ "' is zero-sized (must have @sizeOf(T) > 0)";
             }
-            inline for (un.fields) |field| {
-                if (comptime podDiagnostic(field.type)) |msg| {
-                    return "union field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (un.field_names, un.field_types) |field_name, field_type| {
+                if (comptime podDiagnostic(field_type)) |msg| {
+                    return "union field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
@@ -229,7 +230,7 @@ fn scratchArgDiagnostic(comptime T: type) ?[]const u8 {
             if (ptr.child == std.mem.Allocator) {
                 return "pointer to 'std.mem.Allocator' ('" ++ @typeName(T) ++ "') is forbidden in scratch args";
             }
-            if (!ptr.is_const and comptime hasPointers(ptr.child)) {
+            if (!ptr.attrs.@"const" and comptime hasPointers(ptr.child)) {
                 return "mutable out-pointer '" ++ @typeName(T) ++ "' whose pointee contains pointers is forbidden in scratch args";
             }
             if (comptime scratchArgDiagnostic(ptr.child)) |msg| {
@@ -242,17 +243,17 @@ fn scratchArgDiagnostic(comptime T: type) ?[]const u8 {
         .vector => |vec| scratchArgDiagnostic(vec.child),
         .error_union => |eu| scratchArgDiagnostic(eu.payload),
         .@"struct" => |st| {
-            inline for (st.fields) |field| {
-                if (comptime scratchArgDiagnostic(field.type)) |msg| {
-                    return "field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (st.field_names, st.field_types) |field_name, field_type| {
+                if (comptime scratchArgDiagnostic(field_type)) |msg| {
+                    return "field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
         },
         .@"union" => |un| {
-            inline for (un.fields) |field| {
-                if (comptime scratchArgDiagnostic(field.type)) |msg| {
-                    return "union field '" ++ field.name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
+            inline for (un.field_names, un.field_types) |field_name, field_type| {
+                if (comptime scratchArgDiagnostic(field_type)) |msg| {
+                    return "union field '" ++ field_name ++ "' in '" ++ @typeName(T) ++ "': " ++ msg;
                 }
             }
             return null;
@@ -267,9 +268,9 @@ fn scratchArgsDiagnostic(comptime ArgsT: type) ?[]const u8 {
     if (info != .@"struct") {
         return "args must be a tuple or struct, got '" ++ @typeName(ArgsT) ++ "'";
     }
-    inline for (info.@"struct".fields) |field| {
-        if (comptime scratchArgDiagnostic(field.type)) |msg| {
-            return "argument '" ++ field.name ++ "' (" ++ @typeName(field.type) ++ "): " ++ msg;
+    inline for (info.@"struct".field_names, info.@"struct".field_types) |field_name, field_type| {
+        if (comptime scratchArgDiagnostic(field_type)) |msg| {
+            return "argument '" ++ field_name ++ "' (" ++ @typeName(field_type) ++ "): " ++ msg;
         }
     }
     return null;
@@ -455,7 +456,7 @@ pub const SealedMemfd = enum(i32) {
     }
 
     pub fn rawFd(self: SealedMemfd) i32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -750,7 +751,7 @@ test "UnsealedMemfd and SealedMemfd typestate enforcement" {
         const info = @typeInfo(SealedMemfd);
         if (info != .@"enum") @compileError("SealedMemfd must be an enum");
         if (info.@"enum".tag_type != i32) @compileError("SealedMemfd tag_type must be i32");
-        if (info.@"enum".is_exhaustive) @compileError("SealedMemfd must be a non-exhaustive enum");
+        if (info.@"enum".mode == .exhaustive) @compileError("SealedMemfd must be a non-exhaustive enum");
         if (@sizeOf(SealedMemfd) != @sizeOf(i32)) @compileError("SealedMemfd must be 4 bytes");
         assertNoPointers(SealedMemfd);
     }

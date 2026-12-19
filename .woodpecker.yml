@@ -8,9 +8,9 @@ steps:
       # Install dependencies for downloading and unpacking Zig
       - apk add --no-cache curl xz git
       
-      # Download and install Zig 0.16.0
-      - curl -L https://ziglang.org/download/0.16.0/zig-linux-x86_64-0.16.0.tar.xz | tar -xJ -C /usr/local
-      - ln -s /usr/local/zig-linux-x86_64-0.16.0/zig /usr/local/bin/zig
+      # Download and install Zig 0.17.1
+      - curl -L https://ziglang.org/download/0.17.1/zig-linux-x86_64-0.17.1.tar.xz | tar -xJ -C /usr/local
+      - ln -s /usr/local/zig-linux-x86_64-0.17.1/zig /usr/local/bin/zig
       - zig version
 
       # 1. Run the test suite on host (Linux)

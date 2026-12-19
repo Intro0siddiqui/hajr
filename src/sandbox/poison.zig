@@ -73,7 +73,7 @@ pub const PoisonableRingMetadata = sandbox.RingMetadata;
 
 /// Poison the ring with cause
 pub fn poisonRing(ring: *PoisonableRingMetadata, cause: PoisonCause) void {
-    ring.poison_cause.store(@intFromEnum(cause), .release);
+    ring.poison_cause.store(@backingInt(cause), .release);
     ring.poison_bit.store(true, .release);
 }
 
@@ -172,10 +172,10 @@ pub const Tier0Observer = struct {
                 const record = PoisonRecord{
                     .timestamp_ns = timestamp,
                     .sandbox_id = ring.sandbox_id,
-                    .cause = @intFromEnum(ring.getPoisonCause()),
+                    .cause = @backingInt(ring.getPoisonCause()),
                     .sequence_at_fault = ring.metadata.sequence.load(.acquire),
                     .expected_sequence = ring.expected_sequence,
-                    .context = [1]u8{0} ** 64,
+                    .context = @splat(0),
                 };
 
                 try observer.poison_log.append(std.heap.page_allocator, record);
@@ -457,7 +457,7 @@ test "getRingPoisonCause falls back to unknown on out-of-range stored cause" {
     meta.poison_cause.store(9999, .release);
     try std.testing.expectEqual(PoisonCause.unknown, getRingPoisonCause(&meta));
 
-    meta.poison_cause.store(@intFromEnum(PoisonCause.jit_escape), .release);
+    meta.poison_cause.store(@backingInt(PoisonCause.jit_escape), .release);
     try std.testing.expectEqual(PoisonCause.jit_escape, getRingPoisonCause(&meta));
 
     // Same fallback through ObservableRing.getPoisonCause.
@@ -525,7 +525,7 @@ test "Tier0Observer falls back to unknown cause for out-of-range poison cause" {
     try std.testing.expect(CallbackState.called);
     try std.testing.expectEqual(PoisonCause.unknown, CallbackState.called_cause);
     try std.testing.expectEqual(@as(usize, 1), observer.poison_log.items.len);
-    try std.testing.expectEqual(@intFromEnum(PoisonCause.unknown), observer.poison_log.items[0].cause);
+    try std.testing.expectEqual(@backingInt(PoisonCause.unknown), observer.poison_log.items[0].cause);
 }
 
 test "Tier0Observer.checkAllRings detects poisoned rings and logs records" {

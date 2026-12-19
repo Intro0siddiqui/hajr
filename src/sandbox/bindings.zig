@@ -113,7 +113,7 @@ const windows_ring = if (builtin.os.tag == .windows) struct {
 
     fn name(id: u64, buf: *[96:0]u16) ?[*:0]const u16 {
         var utf8_buf: [64:0]u8 = undefined;
-        const s = std.fmt.bufPrintZ(&utf8_buf, "Local\\hajr-ring-{d}", .{id}) catch return null;
+        const s = bufPrintZ(&utf8_buf, "Local\\hajr-ring-{d}", .{id}) catch return null;
         const len = std.unicode.utf8ToUtf16Le(buf, s) catch return null;
         buf[len] = 0;
         return @ptrCast(buf);
@@ -187,7 +187,7 @@ pub export fn hajr_trace_set_process_kind(kind: u8) callconv(.c) void {
 }
 
 pub export fn hajr_trace_get_process_kind() callconv(.c) u8 {
-    return @intFromEnum(trace.getProcessKind());
+    return @backingInt(trace.getProcessKind());
 }
 
 pub export fn hajr_trace_ipc_msg(msg_name_id: u32, dst_id: u64, payload_len: u32, direction: u8) callconv(.c) void {
@@ -733,7 +733,7 @@ export fn __hajr_create_anonymous_ring(data_size: usize) callconv(.c) u64 {
         const pid = std.posix.system.getpid();
         const count = darwin_ring_counter.fetchAdd(1, .monotonic);
         var name_buf: [64:0]u8 = undefined;
-        const name_slice = std.fmt.bufPrintZ(&name_buf, "/hajr-shm-{d}-{d}", .{ pid, count }) catch return std.math.maxInt(u64);
+        const name_slice = bufPrintZ(&name_buf, "/hajr-shm-{d}-{d}", .{ pid, count }) catch return std.math.maxInt(u64);
 
         const oflag: c_int = 0x0002 | 0x0200 | 0x0800; // O_RDWR | O_CREAT | O_EXCL
         const fd = darwin.shm_open(name_slice.ptr, oflag, @as(c_uint, 0o600));
@@ -1537,7 +1537,7 @@ test "C-ABI corrupt ring indices and unsealed memfd return -3" {
         const cmsg_hdr_aligned: usize = (@sizeOf(linux.cmsghdr) + align_mask) & ~align_mask;
         const cmsg_len_fd: usize = cmsg_hdr_aligned + @sizeOf(i32);
         const cmsg_space_fd: usize = cmsg_hdr_aligned + ((@sizeOf(i32) + align_mask) & ~align_mask);
-        var ctrl_buf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = [_]u8{0} ** cmsg_space_fd;
+        var ctrl_buf: [cmsg_space_fd]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
         const cmsg: *linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
         cmsg.* = .{
             .len = cmsg_len_fd,
@@ -1567,4 +1567,12 @@ test "C-ABI corrupt ring indices and unsealed memfd return -3" {
 
         try std.testing.expectEqual(@as(i32, -3), hajr_ipc_recv_with_ool(c_ring, sv[1], &out_msg));
     }
+}
+
+/// Zig 0.17 removed `std.fmt.bufPrintZ`; format with a trailing NUL.
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const s = try std.fmt.bufPrint(buf, fmt, args);
+    if (s.len >= buf.len) return error.NoSpaceLeft;
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
 }

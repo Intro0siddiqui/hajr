@@ -1,6 +1,6 @@
 # Hajr Zig Developer Guide
 
-This guide defines the engineering standards, architectural patterns, and Zig `0.16.0` constraints for the Hajr project. All contributors must adhere to these rules to maintain portability and security.
+This guide defines the engineering standards, architectural patterns, and Zig `0.17.1` constraints for the Hajr project. All contributors must adhere to these rules to maintain portability and security.
 
 ---
 
@@ -31,7 +31,7 @@ The HAL is the boundary between hardware primitives (MPK/MTE) and the browser co
 
 ### Critical Architectural Rules
 - **No Redundant Syscalls**: Do not call `mprotect` immediately before `pkey_mprotect`. The latter already handles memory protection; calling both causes performance degradation and potential race conditions.
-- **Constant Naming**: Use the UPPERCASE naming convention for `std.posix` fields as enforced by the local 0.16.0 build (e.g., `posix.PROT{ .READ = true }`).
+- **Constant Naming**: Use the UPPERCASE naming convention for `std.posix` fields as enforced by the local 0.17.1 build (e.g., `posix.PROT{ .READ = true }`).
 - **Win32 API Direct-Declaration**: Because `std.os.windows` does not expose Virtual Memory or Exception Handling APIs, all required Windows APIs must be hand-declared in `src/hw/windows/` using `extern` and `callconv(.winapi)`.
 
 ---

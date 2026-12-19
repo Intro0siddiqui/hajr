@@ -458,7 +458,7 @@ pub fn denyWithExceptions(rules: []const PathRule) !void {
             if (maybe_fd == null) {
                 std.debug.print(
                     "[HAJR-LANDLOCK] WARNING: failed to open path '{s}', errno={d} ({s})\n",
-                    .{ rule.path, @intFromEnum(open_err), @tagName(open_err) },
+                    .{ rule.path, @backingInt(open_err), @tagName(open_err) },
                 );
                 continue;
             }
@@ -536,7 +536,7 @@ pub fn allowPathAccess(path: [:0]const u8, allowed_access: u64) !void {
     if (path_fd_opt == null) {
         std.debug.print(
             "[HAJR-LANDLOCK] ERROR: allowPathAccess failed to open path '{s}', errno={d} ({s})\n",
-            .{ path, @intFromEnum(open_err), @tagName(open_err) },
+            .{ path, @backingInt(open_err), @tagName(open_err) },
         );
         _ = std.os.linux.syscall1(.close, @as(u64, @intCast(ruleset_fd)));
         return error.PathOpenFailed;
@@ -581,7 +581,7 @@ pub fn allowPathAccess(path: [:0]const u8, allowed_access: u64) !void {
     if (add_err != .SUCCESS) {
         std.debug.print(
             "[HAJR-LANDLOCK] ERROR: addPathRule failed for '{s}' (is_dir={}, access=0x{x}), errno={d} ({s})\n",
-            .{ path, is_dir, access, @intFromEnum(add_err), @tagName(add_err) },
+            .{ path, is_dir, access, @backingInt(add_err), @tagName(add_err) },
         );
         _ = std.os.linux.syscall1(.close, @as(u64, @intCast(ruleset_fd)));
         return error.LandlockRuleFailed;
@@ -652,9 +652,9 @@ test "openPathWithErrno rejects symlinks with ELOOP when no_follow is true" {
     var base_buf: [128]u8 = undefined;
     const base_dir = try std.fmt.bufPrint(&base_buf, "/tmp/hajr-landlock-nofollow-{d}", .{pid});
     var target_buf: [160]u8 = undefined;
-    const target_dir = try std.fmt.bufPrintZ(&target_buf, "{s}/target", .{base_dir});
+    const target_dir = try bufPrintZ(&target_buf, "{s}/target", .{base_dir});
     var link_buf: [160]u8 = undefined;
-    const link_path = try std.fmt.bufPrintZ(&link_buf, "{s}/link", .{base_dir});
+    const link_path = try bufPrintZ(&link_buf, "{s}/link", .{base_dir});
 
     const cwd = std.Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, target_dir, .fromMode(0o700));
@@ -700,13 +700,13 @@ test "openPathWithErrno rejects intermediate parent symlink with ELOOP when no_f
     var base_buf: [128]u8 = undefined;
     const base_dir = try std.fmt.bufPrint(&base_buf, "/tmp/hajr-landlock-parent-sym-{d}", .{pid});
     var real_parent_buf: [160]u8 = undefined;
-    const real_parent = try std.fmt.bufPrintZ(&real_parent_buf, "{s}/real-parent", .{base_dir});
+    const real_parent = try bufPrintZ(&real_parent_buf, "{s}/real-parent", .{base_dir});
     var real_leaf_buf: [192]u8 = undefined;
-    const real_leaf = try std.fmt.bufPrintZ(&real_leaf_buf, "{s}/real-parent/.zawra-webprocess-cache", .{base_dir});
+    const real_leaf = try bufPrintZ(&real_leaf_buf, "{s}/real-parent/.zawra-webprocess-cache", .{base_dir});
     var sym_parent_buf: [160]u8 = undefined;
-    const sym_parent = try std.fmt.bufPrintZ(&sym_parent_buf, "{s}/sym-parent", .{base_dir});
+    const sym_parent = try bufPrintZ(&sym_parent_buf, "{s}/sym-parent", .{base_dir});
     var sym_leaf_buf: [192]u8 = undefined;
-    const sym_leaf = try std.fmt.bufPrintZ(&sym_leaf_buf, "{s}/sym-parent/.zawra-webprocess-cache", .{base_dir});
+    const sym_leaf = try bufPrintZ(&sym_leaf_buf, "{s}/sym-parent/.zawra-webprocess-cache", .{base_dir});
 
     const cwd = std.Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, real_leaf, .fromMode(0o700));
@@ -752,4 +752,12 @@ test "openPathWithErrno rejects intermediate parent symlink with ELOOP when no_f
     try std.testing.expect(follow_fd != null);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, err_follow);
     _ = std.os.linux.syscall1(.close, @as(u64, @intCast(follow_fd.?)));
+}
+
+/// Zig 0.17 removed `std.fmt.bufPrintZ`; format with a trailing NUL.
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const s = try std.fmt.bufPrint(buf, fmt, args);
+    if (s.len >= buf.len) return error.NoSpaceLeft;
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
 }

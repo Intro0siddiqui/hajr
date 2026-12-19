@@ -58,7 +58,7 @@ pub const HardwareProtection = struct {
         switch (builtin.cpu.arch) {
             .x86_64, .x86 => {
                 // Check if the current CPU supports PKU via compile-time feature detection
-                if (builtin.cpu.features.isEnabled(@intFromEnum(std.Target.x86.Feature.pku))) {
+                if (builtin.cpu.features.isEnabled(@backingInt(std.Target.x86.Feature.pku))) {
                     if (hw.compartment.global_allocator.detectMpk()) {
                         return .intel_mpk;
                     }
@@ -115,21 +115,21 @@ pub const RingMetadata = extern struct {
     /// Write index from producer
     write_index: std.atomic.Value(u64),
     /// Padding to avoid false sharing
-    _pad1: [56]u8 = [1]u8{0} ** 56,
+    _pad1: [56]u8 = @splat(0),
     /// Read index from consumer
     read_index: std.atomic.Value(u64),
     /// Padding
-    _pad2: [56]u8 = [1]u8{0} ** 56,
+    _pad2: [56]u8 = @splat(0),
     /// Sequence number for validation
     sequence: std.atomic.Value(u64),
     /// Poison bit (set atomically on fault)
     poison_bit: std.atomic.Value(bool),
     /// Explicit padding between 1-byte poison_bit and 4-byte aligned poison_cause
-    _pad_poison: [3]u8 = .{0} ** 3,
+    _pad_poison: [3]u8 = @splat(0),
     /// Poison cause
     poison_cause: std.atomic.Value(u32),
     /// Padding to fill 64 bytes (8 + 1 + 3 + 4 + 48 = 64)
-    _pad3: [48]u8 = .{0} ** 48,
+    _pad3: [48]u8 = @splat(0),
 };
 
 comptime {
@@ -299,13 +299,13 @@ pub const SandboxTier = enum(u8) {
     isolated = 3,
 
     pub fn getProtectionKey(tier: SandboxTier) HardwareProtection.Key {
-        if (tier == .root) return .{ .value = 0, .tier = @intFromEnum(tier), .is_dynamic = false };
+        if (tier == .root) return .{ .value = 0, .tier = @backingInt(tier), .is_dynamic = false };
 
         // Attempt to allocate/lookup a key dynamically
         if (hw.compartment.global_allocator.alloc()) |token| {
-            return .{ .value = token.id, .tier = @intFromEnum(tier), .is_dynamic = true };
+            return .{ .value = token.id, .tier = @backingInt(tier), .is_dynamic = true };
         } else |_| {
-            return .{ .value = @intFromEnum(tier), .tier = @intFromEnum(tier), .is_dynamic = false };
+            return .{ .value = @backingInt(tier), .tier = @backingInt(tier), .is_dynamic = false };
         }
     }
 };
@@ -519,13 +519,13 @@ pub const Message = struct {
 
         return Message{
             .header = .{
-                .msg_type = @intFromEnum(msg_type),
+                .msg_type = @backingInt(msg_type),
                 .length = length,
                 .sequence = sequence,
                 .source_id = source_id,
                 .target_id = target_id,
                 .timestamp = timestamp,
-                .checksum = std.hash.crc.Crc32.hash(payload),
+                .checksum = std.hash.Crc32.hash(payload),
             },
             .payload = payload,
         };
@@ -559,7 +559,7 @@ pub const Message = struct {
 
         const payload_len = header.length - @sizeOf(MessageHeader);
         const payload = buf[@sizeOf(MessageHeader)..][0..payload_len];
-        if (header.checksum != std.hash.crc.Crc32.hash(payload)) {
+        if (header.checksum != std.hash.Crc32.hash(payload)) {
             return error.ChecksumMismatch;
         }
         return Message{
@@ -776,9 +776,9 @@ test "Message serialization" {
     try msg.serialize(&buf);
 
     const deserialized = try Message.deserialize(&buf);
-    try std.testing.expectEqual(@as(u32, @intFromEnum(MessageType.execute)), deserialized.header.msg_type);
+    try std.testing.expectEqual(@as(u32, @backingInt(MessageType.execute)), deserialized.header.msg_type);
     try std.testing.expectEqual(@as(u64, 42), deserialized.header.sequence);
-    try std.testing.expectEqual(std.hash.crc.Crc32.hash(payload), deserialized.header.checksum);
+    try std.testing.expectEqual(std.hash.Crc32.hash(payload), deserialized.header.checksum);
 }
 
 test "Message deserialization detects payload tampering" {

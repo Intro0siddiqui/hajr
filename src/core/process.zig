@@ -15,7 +15,7 @@ pub const ExitPacket = extern struct {
     status: u32,
 };
 
-pub var g_supervisor_status_fds: [8]i32 = [_]i32{-1} ** 8;
+pub var g_supervisor_status_fds: [8]i32 = @splat(-1);
 pub var g_last_supervisor_status_fd: i32 = -1;
 
 pub fn getSupervisorStatusFd(process_type: u32) i32 {
@@ -38,9 +38,9 @@ pub fn spawnCompartment(
 
     if (comptime builtin.os.tag == .linux) {
         // 1. Prepare all data BEFORE fork (async-signal-safe)
-        const path_z = try allocator.dupeZ(u8, path);
+        const path_z = try dupeZ(allocator, path);
         defer allocator.free(path_z);
-        
+
         var c_argv = try allocator.alloc(?[*:0]const u8, argv.len + 1);
         @memset(c_argv, null);
         defer {
@@ -50,7 +50,7 @@ pub fn spawnCompartment(
             allocator.free(c_argv);
         }
         for (argv, 0..) |arg, i| {
-            c_argv[i] = (try allocator.dupeZ(u8, arg)).ptr;
+            c_argv[i] = (try dupeZ(allocator, arg)).ptr;
         }
         c_argv[argv.len] = null;
 
@@ -81,8 +81,8 @@ pub fn spawnCompartment(
                 };
                 if (cache_ok) {
                     var entry_buf: [4128]u8 = undefined;
-                    if (std.fmt.bufPrintZ(&entry_buf, "XDG_CACHE_HOME={s}", .{cache_dir})) |entry_slice| {
-                        if (allocator.dupeZ(u8, entry_slice)) |entry_z| {
+                    if (bufPrintZ(&entry_buf, "XDG_CACHE_HOME={s}", .{cache_dir})) |entry_slice| {
+                        if (dupeZ(allocator, entry_slice)) |entry_z| {
                             child_env_entry_z = entry_z;
                             var env_count: usize = 0;
                             while (envp[env_count] != null) env_count += 1;
@@ -123,7 +123,7 @@ pub fn spawnCompartment(
             return error.SpawnFailed;
         }
         const pid = res_fork;
-        
+
         if (pid == 0) {
             // Child process - ONLY ASYNC-SIGNAL-SAFE CODE HERE
             if (pipe_ok) {
@@ -179,7 +179,7 @@ pub fn spawnCompartment(
                 const prctl_err = std.os.linux.errno(res_prctl);
                 if (prctl_err != .SUCCESS) {
                     var buf: [64]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] DIAG: prctl(PR_SET_DUMPABLE) failed, errno={d}\n", .{@intFromEnum(prctl_err)}) catch "prctl failed\n";
+                    const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] DIAG: prctl(PR_SET_DUMPABLE) failed, errno={d}\n", .{@backingInt(prctl_err)}) catch "prctl failed\n";
                     _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
                 }
 
@@ -197,7 +197,7 @@ pub fn spawnCompartment(
                 if (@as(isize, @bitCast(fd_uid)) < 0) {
                     const err_no = std.os.linux.errno(fd_uid);
                     var buf: [96]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to open uid_map, errno={d}, continuing...\n", .{@intFromEnum(err_no)}) catch "uid_map open failed\n";
+                    const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to open uid_map, errno={d}, continuing...\n", .{@backingInt(err_no)}) catch "uid_map open failed\n";
                     _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
                 } else {
                     var uid_buf: [32]u8 = undefined;
@@ -207,7 +207,7 @@ pub fn spawnCompartment(
                     if (@as(isize, @bitCast(uid_written)) != uid_str.len) {
                         const err_no = std.os.linux.errno(uid_written);
                         var buf: [96]u8 = undefined;
-                        const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to write uid_map, errno={d}, continuing...\n", .{@intFromEnum(err_no)}) catch "uid_map write failed\n";
+                        const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to write uid_map, errno={d}, continuing...\n", .{@backingInt(err_no)}) catch "uid_map write failed\n";
                         _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
                     } else {
                         const ok_msg = "[HAJR-CHILD] DIAG: uid_map write succeeded\n";
@@ -227,7 +227,7 @@ pub fn spawnCompartment(
                 if (@as(isize, @bitCast(fd_gid)) < 0) {
                     const err_no = std.os.linux.errno(fd_gid);
                     var buf: [96]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to open gid_map, errno={d}, continuing...\n", .{@intFromEnum(err_no)}) catch "gid_map open failed\n";
+                    const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to open gid_map, errno={d}, continuing...\n", .{@backingInt(err_no)}) catch "gid_map open failed\n";
                     _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
                 } else {
                     var gid_buf: [32]u8 = undefined;
@@ -237,7 +237,7 @@ pub fn spawnCompartment(
                     if (@as(isize, @bitCast(gid_written)) != gid_str.len) {
                         const err_no = std.os.linux.errno(gid_written);
                         var buf: [96]u8 = undefined;
-                        const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to write gid_map, errno={d}, continuing...\n", .{@intFromEnum(err_no)}) catch "gid_map write failed\n";
+                        const msg = std.fmt.bufPrint(&buf, "[HAJR-CHILD] WARNING: failed to write gid_map, errno={d}, continuing...\n", .{@backingInt(err_no)}) catch "gid_map write failed\n";
                         _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
                     } else {
                         const ok_msg2 = "[HAJR-CHILD] DIAG: gid_map write succeeded\n";
@@ -274,7 +274,7 @@ pub fn spawnCompartment(
                 if (std.posix.W.IFEXITED(status_mid)) {
                     hw.os.exitProcess(std.posix.W.EXITSTATUS(status_mid));
                 } else if (std.posix.W.IFSIGNALED(status_mid)) {
-                    const sig_mid = @intFromEnum(std.posix.W.TERMSIG(status_mid));
+                    const sig_mid = @backingInt(std.posix.W.TERMSIG(status_mid));
                     hw.os.exitProcess(128 + @as(u8, @truncate(sig_mid)));
                 } else {
                     hw.os.exitProcess(1);
@@ -314,7 +314,7 @@ pub fn spawnCompartment(
                 }
 
                 if (std.posix.W.IFSIGNALED(status_child)) {
-                    const sig = @intFromEnum(std.posix.W.TERMSIG(status_child));
+                    const sig = @backingInt(std.posix.W.TERMSIG(status_child));
                     var diag_buf: [256]u8 = undefined;
                     const diag_msg = std.fmt.bufPrint(
                         &diag_buf,
@@ -410,7 +410,7 @@ pub fn spawnCompartment(
         }
     } else if (comptime builtin.os.tag == .macos) {
         // Darwin/macOS process spawning with Hajr IPC FD inheritance
-        const path_z = try allocator.dupeZ(u8, path);
+        const path_z = try dupeZ(allocator, path);
         defer allocator.free(path_z);
 
         var c_argv = try allocator.alloc(?[*:0]const u8, argv.len + 1);
@@ -422,7 +422,7 @@ pub fn spawnCompartment(
             allocator.free(c_argv);
         }
         for (argv, 0..) |arg, i| {
-            c_argv[i] = (try allocator.dupeZ(u8, arg)).ptr;
+            c_argv[i] = (try dupeZ(allocator, arg)).ptr;
         }
         c_argv[argv.len] = null;
 
@@ -465,11 +465,11 @@ pub fn spawnCompartment(
         var threaded_io = std.Io.Threaded.init(allocator, .{});
         defer threaded_io.deinit();
         const io = threaded_io.io();
-        
+
         const child = try std.process.spawn(io, .{
             .argv = argv,
         });
-        
+
         if (comptime builtin.os.tag == .windows) {
             out_socket.* = -1;
             if (child.id) |h| {
@@ -482,4 +482,22 @@ pub fn spawnCompartment(
             return @intCast(child.id orelse 0);
         }
     }
+}
+
+/// Zig 0.17 removed `Allocator.dupeZ`; duplicate `s` with a trailing NUL.
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const dup = try allocator.dupe(u8, s);
+    defer allocator.free(dup);
+    const z = try allocator.alloc(u8, dup.len + 1);
+    @memcpy(z[0..dup.len], dup);
+    z[dup.len] = 0;
+    return z[0..dup.len :0];
+}
+
+/// Zig 0.17 removed `std.fmt.bufPrintZ`; format with a trailing NUL.
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const s = try std.fmt.bufPrint(buf, fmt, args);
+    if (s.len >= buf.len) return error.NoSpaceLeft;
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
 }

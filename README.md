@@ -34,7 +34,7 @@ Hajr enforces a strict 4-tier security model using protection keys:
 ## Developer Guide
 
 ### Prerequisites
-*   **Zig `0.16.0`** is strictly required.
+*   **Zig `0.17.1`** is strictly required.
 *   The project supports **Linux** (`x86_64`, `aarch64`), **Android** (`x86_64`, `aarch64`, API 29+), **Windows** (`x86_64`), and **macOS** (`x86_64`, `aarch64`).
 *   For cross-platform behavior, hardware-assisted vs. software-fallback isolation, and OS-specific details, see [PORTABILITY.md](file:///home/Intro/spectre-enviroment/hajr/PORTABILITY.md).
 

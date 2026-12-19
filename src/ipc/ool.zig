@@ -307,7 +307,7 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
             .len = sentinel.len,
         }};
 
-        var ctrl_buf: [CMSG_SPACE_FD]u8 align(@alignOf(linux.cmsghdr)) = [_]u8{0} ** CMSG_SPACE_FD;
+        var ctrl_buf: [CMSG_SPACE_FD]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
         const cmsg: *linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
         cmsg.* = .{
             .len = CMSG_LEN_FD,
@@ -394,7 +394,7 @@ const linux_ool = if (builtin.os.tag == .linux) struct {
             .len = sentinel.len,
         }};
 
-        var ctrl_buf: [CMSG_SPACE_FD]u8 align(@alignOf(linux.cmsghdr)) = [_]u8{0} ** CMSG_SPACE_FD;
+        var ctrl_buf: [CMSG_SPACE_FD]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
         var msg = linux.msghdr{
             .name = null,
             .namelen = 0,
@@ -999,7 +999,7 @@ test "OOL spillover: corrupt and oversized length rejection" {
     {
         var ring = try sandbox.HardenedRingBuffer.create(4096, .{ .value = 0, .tier = 0 }, .trusted);
         defer ring.destroy();
-        var small_buf: [64]u8 = [_]u8{0xAB} ** 64;
+        var small_buf: [64]u8 = @splat(0xAB);
         try std.testing.expectError(
             error.PayloadTooLarge,
             sendHardened(&ring, sv[0], &small_buf, .{ .max_payload_size = 32 }),
@@ -1286,7 +1286,7 @@ test "OOL spillover: corrupted ring indices (used > ring.size) rejected without 
         defer _ = std.posix.system.close(sv[0]);
         defer _ = std.posix.system.close(sv[1]);
 
-        var big: [3000]u8 = [_]u8{0x42} ** 3000;
+        var big: [3000]u8 = @splat(0x42);
         try std.testing.expectError(
             error.CorruptRingIndices,
             sendHardened(&ring, sv[0], &big, .{}),
@@ -1332,7 +1332,7 @@ test "OOL spillover: multi-FD SCM_RIGHTS datagram rejected with zero FD leaks" {
         .base = &sentinel,
         .len = sentinel.len,
     }};
-    var ctrl_buf: [64]u8 align(@alignOf(linux.cmsghdr)) = [_]u8{0} ** 64;
+    var ctrl_buf: [64]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
     const cmsg: *linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
     cmsg.* = .{
         .len = two_fd_cmsg_len,
@@ -1390,7 +1390,7 @@ test "OOL spillover: malformed/multi-FD datagram rejected without ring/fd_sock d
             .base = &sentinel,
             .len = sentinel.len,
         }};
-        var ctrl_buf: [64]u8 align(@alignOf(linux.cmsghdr)) = [_]u8{0} ** 64;
+        var ctrl_buf: [64]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
         const cmsg: *linux.cmsghdr = @ptrCast(&ctrl_buf[0]);
         cmsg.* = .{
             .len = two_fd_cmsg_len,

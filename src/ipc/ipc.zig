@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const atomic = std.atomic;
-const crc = std.hash.crc;
+const crc = std.hash;
 const hw = @import("../hw/mod.zig");
 const sandbox = @import("../core/sandbox.zig");
 const comptime_safety = @import("../comptime_safety.zig");

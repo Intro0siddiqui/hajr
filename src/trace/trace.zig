@@ -45,7 +45,7 @@ pub const TraceRecord = extern struct {
     source_tier: u8,
     target_tier: u8,
     occupied: u8,
-    _pad: [17]u8 = .{0} ** 17,
+    _pad: [17]u8 = @splat(0),
 };
 
 comptime {
@@ -67,13 +67,13 @@ pub var global: atomic.Value(?*TraceRing) = atomic.Value(?*TraceRing).init(null)
 var init_once: atomic.Value(u32) = atomic.Value(u32).init(0);
 var global_ipc_seq: atomic.Value(u64) = atomic.Value(u64).init(1);
 
-var msg_name_table: [4096]?[*:0]const u8 = [_]?[*:0]const u8{null} ** 4096;
+var msg_name_table: [4096]?[*:0]const u8 = @splat(null);
 
 pub fn registerMsgName(id: u32, name: [*:0]const u8) void {
     if (id < 4096) {
         if (@atomicLoad(?[*:0]const u8, &msg_name_table[id], .acquire) == null) {
             const span = std.mem.span(name);
-            const duped = std.heap.c_allocator.dupeZ(u8, span) catch return;
+            const duped = dupeZ(std.heap.c_allocator, span) catch return;
             @atomicStore(?[*:0]const u8, &msg_name_table[id], duped.ptr, .release);
         }
     }
@@ -92,10 +92,10 @@ pub fn nextIpcSeq() u64 {
     return global_ipc_seq.fetchAdd(1, .acq_rel);
 }
 
-pub var current_process_kind: atomic.Value(u8) = atomic.Value(u8).init(@intFromEnum(ProcessKind.unknown));
+pub var current_process_kind: atomic.Value(u8) = atomic.Value(u8).init(@backingInt(ProcessKind.unknown));
 
 pub fn setProcessKind(kind: ProcessKind) void {
-    current_process_kind.store(@intFromEnum(kind), .release);
+    current_process_kind.store(@backingInt(kind), .release);
 }
 
 pub fn getProcessKind() ProcessKind {
@@ -144,7 +144,7 @@ pub fn init(allocator: std.mem.Allocator) void {
     };
     global.store(tr, .release);
 
-    const owned_path = allocator.dupeZ(u8, path) catch return;
+    const owned_path = dupeZ(allocator, path) catch return;
     _ = std.Thread.spawn(.{}, consumer.drainLoop, .{ tr, owned_path }) catch {};
 }
 
@@ -183,9 +183,9 @@ pub fn recordFfi(
         .ipc_sequence = seq,
         .payload_len = @intCast(data_len),
         .msg_type = 0,
-        .event_kind = @intFromEnum(event),
+        .event_kind = @backingInt(event),
         .source_proc = current_process_kind.load(.acquire),
-        .target_proc = @intFromEnum(ProcessKind.unknown),
+        .target_proc = @backingInt(ProcessKind.unknown),
         .was_dropped = 0,
         .source_tier = ring_tier,
         .target_tier = 0,
@@ -233,9 +233,9 @@ pub fn recordIpc(
         .ipc_sequence = seq,
         .payload_len = payload_len,
         .msg_type = msg_type,
-        .event_kind = @intFromEnum(event),
-        .source_proc = @intFromEnum(source_proc),
-        .target_proc = @intFromEnum(target_proc),
+        .event_kind = @backingInt(event),
+        .source_proc = @backingInt(source_proc),
+        .target_proc = @backingInt(target_proc),
         .was_dropped = 0,
         .source_tier = source_tier,
         .target_tier = target_tier,
@@ -276,12 +276,22 @@ pub fn recordPolicy(
         .ipc_sequence = nextIpcSeq(),
         .payload_len = action,
         .msg_type = reason_code,
-        .event_kind = @intFromEnum(TraceEventKind.policy_event),
+        .event_kind = @backingInt(TraceEventKind.policy_event),
         .source_proc = current_process_kind.load(.acquire),
-        .target_proc = @intFromEnum(ProcessKind.unknown),
+        .target_proc = @backingInt(ProcessKind.unknown),
         .was_dropped = 0,
         .source_tier = action,
         .target_tier = 0,
         .occupied = 1,
     };
+}
+
+/// Zig 0.17 removed `Allocator.dupeZ`; duplicate `s` with a trailing NUL.
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const dup = try allocator.dupe(u8, s);
+    defer allocator.free(dup);
+    const z = try allocator.alloc(u8, dup.len + 1);
+    @memcpy(z[0..dup.len], dup);
+    z[dup.len] = 0;
+    return z[0..dup.len :0];
 }

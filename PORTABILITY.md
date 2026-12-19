@@ -43,9 +43,9 @@ On platforms where user-space hardware protection is unavailable or restricted b
 
 ---
 
-## 3. Win32 API Abstractions (Zig 0.16.0 Compatibility)
+## 3. Win32 API Abstractions (Zig 0.17.1 Compatibility)
 
-Zig `0.16.0`'s `std.os.windows` does not expose memory protection, Vectored Exception Handling, or performance-counter APIs. To support Windows without external dependencies, Hajr hand-declares these symbols directly under `src/hw/windows/` using `.winapi` calling conventions linked to `kernel32`:
+Zig `0.17.1`'s `std.os.windows` does not expose memory protection, Vectored Exception Handling, or performance-counter APIs. To support Windows without external dependencies, Hajr hand-declares these symbols directly under `src/hw/windows/` using `.winapi` calling conventions linked to `kernel32`:
 
 ```zig
 // Example from src/hw/windows/memory.zig

@@ -47,7 +47,7 @@ pub fn apply(profile: Profile) !void {
 pub fn applyCustom(profile_contents: []const u8) !void {
     const default_params = [_]?[*:0]const u8{
         "profile_dir", "/tmp/zawra-profile",
-        "cache_dir", "/tmp/zawra-cache",
+        "cache_dir",   "/tmp/zawra-cache",
         null,
     };
     try applyCustomWithParameters(profile_contents, &default_params);
@@ -56,7 +56,7 @@ pub fn applyCustom(profile_contents: []const u8) !void {
 pub fn applyCustomWithParameters(profile_contents: []const u8, parameters: []const ?[*:0]const u8) !void {
     if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
 
-    const null_terminated = try std.heap.page_allocator.dupeZ(u8, profile_contents);
+    const null_terminated = try dupeZ(std.heap.page_allocator, profile_contents);
     defer std.heap.page_allocator.free(null_terminated);
 
     var error_buf: ?*u8 = null;
@@ -197,20 +197,20 @@ const web_process_profile =
     "  (mach-trap-number 48)\n" ++ // mach_vm_allocate
     ")\n" ++
     "(allow syscall-unix\n" ++
-    "  (syscall-number 0)\n" ++   // read
-    "  (syscall-number 1)\n" ++   // write
-    "  (syscall-number 3)\n" ++   // close
-    "  (syscall-number 4)\n" ++   // open
-    "  (syscall-number 33)\n" ++  // dup2
-    "  (syscall-number 34)\n" ++  // fcntl
-    "  (syscall-number 39)\n" ++  // getppid
-    "  (syscall-number 56)\n" ++  // posix_spawn
-    "  (syscall-number 59)\n" ++  // execve
-    "  (syscall-number 73)\n" ++  // flock
-    "  (syscall-number 78)\n" ++  // readlink
-    "  (syscall-number 83)\n" ++  // symlink
-    "  (syscall-number 97)\n" ++  // socket
-    "  (syscall-number 98)\n" ++  // connect
+    "  (syscall-number 0)\n" ++ // read
+    "  (syscall-number 1)\n" ++ // write
+    "  (syscall-number 3)\n" ++ // close
+    "  (syscall-number 4)\n" ++ // open
+    "  (syscall-number 33)\n" ++ // dup2
+    "  (syscall-number 34)\n" ++ // fcntl
+    "  (syscall-number 39)\n" ++ // getppid
+    "  (syscall-number 56)\n" ++ // posix_spawn
+    "  (syscall-number 59)\n" ++ // execve
+    "  (syscall-number 73)\n" ++ // flock
+    "  (syscall-number 78)\n" ++ // readlink
+    "  (syscall-number 83)\n" ++ // symlink
+    "  (syscall-number 97)\n" ++ // socket
+    "  (syscall-number 98)\n" ++ // connect
     "  (syscall-number 104)\n" ++ // bind
     "  (syscall-number 105)\n" ++ // setsockopt
     "  (syscall-number 106)\n" ++ // listen
@@ -228,7 +228,7 @@ const web_process_profile =
     "(allow syscall-unix\n" ++
     "  (syscall-number 197)\n" ++ // mmap
     "  (syscall-number 199)\n" ++ // munmap
-    "  (syscall-number 74)\n" ++  // msync
+    "  (syscall-number 74)\n" ++ // msync
     ")\n" ++
     "\n" ++
     // -- DNS resolution --
@@ -315,20 +315,20 @@ const network_process_profile =
     // -- Process operations --
     "(allow process*)\n" ++
     "(allow syscall-unix\n" ++
-    "  (syscall-number 0)\n" ++   // read
-    "  (syscall-number 1)\n" ++   // write
-    "  (syscall-number 3)\n" ++   // close
-    "  (syscall-number 4)\n" ++   // open
-    "  (syscall-number 33)\n" ++  // dup2
-    "  (syscall-number 34)\n" ++  // fcntl
-    "  (syscall-number 39)\n" ++  // getppid
-    "  (syscall-number 56)\n" ++  // posix_spawn
-    "  (syscall-number 59)\n" ++  // execve
-    "  (syscall-number 73)\n" ++  // flock
-    "  (syscall-number 78)\n" ++  // readlink
-    "  (syscall-number 83)\n" ++  // symlink
-    "  (syscall-number 97)\n" ++  // socket
-    "  (syscall-number 98)\n" ++  // connect
+    "  (syscall-number 0)\n" ++ // read
+    "  (syscall-number 1)\n" ++ // write
+    "  (syscall-number 3)\n" ++ // close
+    "  (syscall-number 4)\n" ++ // open
+    "  (syscall-number 33)\n" ++ // dup2
+    "  (syscall-number 34)\n" ++ // fcntl
+    "  (syscall-number 39)\n" ++ // getppid
+    "  (syscall-number 56)\n" ++ // posix_spawn
+    "  (syscall-number 59)\n" ++ // execve
+    "  (syscall-number 73)\n" ++ // flock
+    "  (syscall-number 78)\n" ++ // readlink
+    "  (syscall-number 83)\n" ++ // symlink
+    "  (syscall-number 97)\n" ++ // socket
+    "  (syscall-number 98)\n" ++ // connect
     "  (syscall-number 104)\n" ++ // bind
     "  (syscall-number 105)\n" ++ // setsockopt
     "  (syscall-number 106)\n" ++ // listen
@@ -346,7 +346,7 @@ const network_process_profile =
     "(allow syscall-unix\n" ++
     "  (syscall-number 197)\n" ++ // mmap
     "  (syscall-number 199)\n" ++ // munmap
-    "  (syscall-number 74)\n" ++  // msync
+    "  (syscall-number 74)\n" ++ // msync
     ")\n" ++
     "\n" ++
     // -- DNS resolution --
@@ -437,20 +437,20 @@ const gpu_process_profile =
     // -- Process operations --
     "(allow process*)\n" ++
     "(allow syscall-unix\n" ++
-    "  (syscall-number 0)\n" ++   // read
-    "  (syscall-number 1)\n" ++   // write
-    "  (syscall-number 3)\n" ++   // close
-    "  (syscall-number 4)\n" ++   // open
-    "  (syscall-number 33)\n" ++  // dup2
-    "  (syscall-number 34)\n" ++  // fcntl
-    "  (syscall-number 39)\n" ++  // getppid
+    "  (syscall-number 0)\n" ++ // read
+    "  (syscall-number 1)\n" ++ // write
+    "  (syscall-number 3)\n" ++ // close
+    "  (syscall-number 4)\n" ++ // open
+    "  (syscall-number 33)\n" ++ // dup2
+    "  (syscall-number 34)\n" ++ // fcntl
+    "  (syscall-number 39)\n" ++ // getppid
     ")\n" ++
     "\n" ++
     // -- Memory management --
     "(allow syscall-unix\n" ++
     "  (syscall-number 197)\n" ++ // mmap
     "  (syscall-number 199)\n" ++ // munmap
-    "  (syscall-number 74)\n" ++  // msync
+    "  (syscall-number 74)\n" ++ // msync
     ")\n";
 
 test "seatbelt profiles exist" {
@@ -459,4 +459,14 @@ test "seatbelt profiles exist" {
     try std.testing.expect(web_process_profile.len > 0);
     try std.testing.expect(network_process_profile.len > 0);
     try std.testing.expect(gpu_process_profile.len > 0);
+}
+
+/// Zig 0.17 removed `Allocator.dupeZ`; duplicate `s` with a trailing NUL.
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const dup = try allocator.dupe(u8, s);
+    defer allocator.free(dup);
+    const z = try allocator.alloc(u8, dup.len + 1);
+    @memcpy(z[0..dup.len], dup);
+    z[dup.len] = 0;
+    return z[0..dup.len :0];
 }
