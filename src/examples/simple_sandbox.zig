@@ -67,7 +67,7 @@ pub fn main() !void {
     std.debug.print("  Sent: \"{s}\"\n", .{test_message});
     
     // Receive message in untrusted sandbox
-    var recv_buf: std.ArrayListUnmanaged(u8) = .{ .items = &.{}, .capacity = 0 };
+    var recv_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer recv_buf.deinit(std.heap.page_allocator);
     
     const header = try channel.recvMsg(std.heap.page_allocator, &recv_buf);
