@@ -1574,5 +1574,5 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     const s = try std.fmt.bufPrint(buf, fmt, args);
     if (s.len >= buf.len) return error.NoSpaceLeft;
     buf[s.len] = 0;
-    return buf[0..s.len :0];
+    return buf[0..s.len :0]; // RULE-06-OK: s.len < buf.len checked above
 }
