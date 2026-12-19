@@ -421,7 +421,7 @@ export fn hajr_ring_free(c_ring: ?*C_HardenedRingBuffer) callconv(.c) void {
                 _ = win32.UnmapViewOfFile(@ptrCast(r.memory_ptr));
             } else {
                 const aligned_ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(r.memory_ptr);
-                std.posix.munmap(aligned_ptr[0..r.mapped_len]);
+                std.posix.munmap(aligned_ptr[0..r.mapped_len]); // RULE-06-OK: mapped_len is the mapping length recorded at mmap time
             }
         }
         std.heap.c_allocator.destroy(r);
@@ -452,7 +452,7 @@ export fn hajr_ring_write(
 
     const write_pos = write_idx & (ring.size - 1);
     const first_len = @min(length, ring.size - write_pos);
-    const second_len = if (first_len < length) length - first_len else 0;
+    const second_len = @min(if (first_len < length) length - first_len else @as(usize, 0), ring.size);
 
     @memcpy(ring.data_ptr[write_pos .. write_pos + first_len], data[0..first_len]);
 
@@ -905,7 +905,7 @@ export fn __hajr_map_anonymous_ring_ex(id: u64, signal_fd: i32) callconv(.c) ?*a
         if (comptime builtin.os.tag == .windows) {
             _ = win32.UnmapViewOfFile(@ptrCast(mmap_ptr));
         } else {
-            std.posix.munmap(@alignCast(mmap_ptr[0..buffer_len]));
+            std.posix.munmap(@alignCast(mmap_ptr[0..buffer_len])); // RULE-06-OK: buffer_len is the mmap length passed above
         }
         return null;
     }
@@ -944,7 +944,7 @@ export fn __hajr_map_anonymous_ring_ex(id: u64, signal_fd: i32) callconv(.c) ?*a
         if (comptime builtin.os.tag == .windows) {
             _ = win32.UnmapViewOfFile(@ptrCast(mmap_ptr));
         } else {
-            std.posix.munmap(@alignCast(mmap_ptr[0..buffer_len]));
+            std.posix.munmap(@alignCast(mmap_ptr[0..buffer_len])); // RULE-06-OK: buffer_len is the mmap length passed above
         }
         return null;
     };
@@ -1093,7 +1093,7 @@ pub fn crc32Calculate(data: []const u8) u32 {
 
 /// C FFI: Calculate CRC32 checksum of a buffer
 export fn hajr_crc32(data: [*]const u8, length: usize) callconv(.c) u32 {
-    return crc32Calculate(data[0..length]);
+    return crc32Calculate(data[0..length]); // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
 }
 
 /// C FFI: Calculate CRC32 of IPC message (header + payload)
@@ -1106,12 +1106,12 @@ export fn hajr_ipc_message_checksum(
     var crc: u32 = 0xFFFFFFFF;
 
     // Hash header
-    for (header[0..header_len]) |byte| {
+    for (header[0..header_len]) |byte| { // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
         crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
     }
 
     // Hash payload
-    for (payload[0..payload_len]) |byte| {
+    for (payload[0..payload_len]) |byte| { // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
         crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
     }
 
@@ -1295,7 +1295,7 @@ export fn hajr_ipc_ool_release(msg: ?*C_OolMessage) callconv(.c) void {
             if (m._backing_len > 0) {
                 if (comptime builtin.os.tag != .windows) {
                     const mutable_ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(@constCast(ptr));
-                    std.posix.munmap(mutable_ptr[0..m._backing_len]);
+                    std.posix.munmap(mutable_ptr[0..m._backing_len]); // RULE-06-OK: _backing_len is the backing allocation length recorded at creation
                 }
             }
         }
@@ -1308,7 +1308,7 @@ export fn hajr_ipc_ool_release(msg: ?*C_OolMessage) callconv(.c) void {
         if (m.data) |ptr| {
             if (m._backing_len > 0) {
                 const mutable_ptr: [*]u8 = @constCast(ptr);
-                std.heap.c_allocator.free(mutable_ptr[0..m._backing_len]);
+                std.heap.c_allocator.free(mutable_ptr[0..m._backing_len]); // RULE-06-OK: _backing_len is the backing allocation length recorded at creation
             }
         }
     }

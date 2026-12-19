@@ -82,7 +82,7 @@ pub fn memAlloc(size: usize) ![]align(page_size) u8 {
     const after: [*]align(page_size) u8 = @alignCast(mapped.ptr + page_size + aligned_size);
     _ = try std.posix.mmap(after, page_size, std.posix.PROT{}, guard_flags, -1, 0);
     const usable: [*]align(page_size) u8 = @alignCast(mapped.ptr + page_size);
-    return usable[0..size];
+    return usable[0..@min(size, aligned_size)];
 }
 
 pub fn memFree(region: []align(page_size) u8) void {

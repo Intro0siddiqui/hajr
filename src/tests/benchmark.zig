@@ -32,7 +32,7 @@ pub fn main() !void {
             ready.store(true, .release);
             while (!done.load(.acquire)) {
                 if (req.tryRecv(std.heap.page_allocator, &b)) |hdr| {
-                    if (std.enums.fromInt(ipc.IpcMessageType, hdr.msg_type)) |msg_type| {
+                    if (ipc.msgTypeFromWire(hdr.msg_type)) |msg_type| {
                         resp.send(msg_type, 2, 1, b.items) catch {};
                     }
                 }

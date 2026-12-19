@@ -24,7 +24,7 @@ pub const IPCRequest = extern struct {
 };
 
 /// Interface for backend service routing.
-/// 
+///
 /// These are *pluggable hooks* for browser-level subsystems (e.g. z-net, BrowserDB).
 /// Hajr itself only provides the routing fabric and default no-op stubs.
 /// The actual backend implementations live in their own repositories and
@@ -37,10 +37,16 @@ pub const BackendHandler = struct {
 /// Default handlers for testing
 pub const DefaultHandlers = BackendHandler{
     .z_fetch = struct {
-        fn f(id: u64, p: []const u8) void { _ = id; _ = p; }
+        fn f(id: u64, p: []const u8) void {
+            _ = id;
+            _ = p;
+        }
     }.f,
     .browser_db = struct {
-        fn f(id: u64, p: []const u8) void { _ = id; _ = p; }
+        fn f(id: u64, p: []const u8) void {
+            _ = id;
+            _ = p;
+        }
     }.f,
 };
 
@@ -67,7 +73,7 @@ pub const RingRouter = struct {
     rings: []ActiveRing,
     ring_count: usize,
     handlers: BackendHandler,
-    
+
     pub const Config = struct {
         max_sandboxes: usize = 16,
         read_buffer_size: usize = std.heap.page_size_min,
@@ -93,7 +99,7 @@ pub const RingRouter = struct {
 
     pub fn registerRing(self: *RingRouter, outbound_ring: *const OutboundRing) !void {
         if (self.ring_count >= self.rings.len) return error.TooManySandboxes;
-        
+
         self.rings[self.ring_count] = .{
             .sandbox_id = outbound_ring.sandbox_id,
             .outbound_base = outbound_ring.base,
@@ -165,7 +171,7 @@ pub const RingRouter = struct {
                 if (avail < @sizeOf(IPCRequest)) continue;
 
                 const read_pos = read_idx & (ring.outbound_size - 1);
-                
+
                 var req: IPCRequest = undefined;
                 const req_size = @sizeOf(IPCRequest);
 
@@ -173,10 +179,13 @@ pub const RingRouter = struct {
                 if (read_pos + req_size > ring.outbound_size) {
                     const first_part = ring.outbound_size - read_pos;
                     const second_part = req_size - first_part;
-                    @memcpy(std.mem.asBytes(&req)[0..first_part], ring.outbound_base[read_pos .. read_pos + first_part]);
-                    @memcpy(std.mem.asBytes(&req)[first_part..req_size], ring.outbound_base[0..second_part]);
+                    const first_end = @min(read_pos + first_part, ring.outbound_size);
+                    const second_end = @min(second_part, ring.outbound_size);
+                    @memcpy(std.mem.asBytes(&req)[0..first_part], ring.outbound_base[read_pos..first_end]);
+                    @memcpy(std.mem.asBytes(&req)[first_part..req_size], ring.outbound_base[0..second_end]);
                 } else {
-                    @memcpy(std.mem.asBytes(&req), ring.outbound_base[read_pos .. read_pos + req_size]);
+                    const header_end = @min(read_pos + req_size, ring.outbound_size);
+                    @memcpy(std.mem.asBytes(&req), ring.outbound_base[read_pos..header_end]);
                 }
 
                 const req_type = std.enums.fromInt(RequestType, req.request_type) orelse .invalid;
@@ -185,7 +194,7 @@ pub const RingRouter = struct {
                     meta.read_index.store(read_idx + bytes_processed, .release);
                     continue;
                 }
-                
+
                 // Safety check: ensure payload is available (bounded to prevent overflow)
                 const required = req_size + req.payload_length;
                 if (avail < required) continue;
@@ -194,30 +203,35 @@ pub const RingRouter = struct {
                 if (req.payload_length > remaining_after_header) continue;
 
                 const payload_pos = (read_pos + req_size) & (ring.outbound_size - 1);
-                
+
                 // Handle split payload
                 if (payload_pos + req.payload_length > ring.outbound_size) {
                     // Split payload: need a temporary buffer to provide a contiguous slice to handlers
                     // We'll use a stack buffer or the router's allocator if it's too large
                     const first_part = ring.outbound_size - payload_pos;
                     const second_part = req.payload_length - first_part;
-                    
+
                     if (req.payload_length <= 1024) {
                         var temp_payload: [1024]u8 = undefined;
-                        @memcpy(temp_payload[0..first_part], ring.outbound_base[payload_pos .. payload_pos + first_part]);
-                        @memcpy(temp_payload[first_part..req.payload_length], ring.outbound_base[0..second_part]);
+                        const first_end = @min(payload_pos + first_part, ring.outbound_size);
+                        @memcpy(temp_payload[0..first_part], ring.outbound_base[payload_pos..first_end]);
+                        const second_end = @min(second_part, ring.outbound_size);
+                        @memcpy(temp_payload[first_part..req.payload_length], ring.outbound_base[0..second_end]);
                         self.route(req_type, ring.sandbox_id, temp_payload[0..req.payload_length]);
                     } else {
                         // For large payloads that wrap, allocate
                         const temp_payload = self.allocator.alloc(u8, req.payload_length) catch continue;
                         defer self.allocator.free(temp_payload);
-                        @memcpy(temp_payload[0..first_part], ring.outbound_base[payload_pos .. payload_pos + first_part]);
-                        @memcpy(temp_payload[first_part..req.payload_length], ring.outbound_base[0..second_part]);
+                        const first_end = @min(payload_pos + first_part, ring.outbound_size);
+                        @memcpy(temp_payload[0..first_part], ring.outbound_base[payload_pos..first_end]);
+                        const second_end = @min(second_part, ring.outbound_size);
+                        @memcpy(temp_payload[first_part..req.payload_length], ring.outbound_base[0..second_end]);
                         self.route(req_type, ring.sandbox_id, temp_payload);
                     }
                 } else {
                     // Contiguous payload
-                    const payload = ring.outbound_base[payload_pos .. payload_pos + req.payload_length];
+                    const payload_end = @min(payload_pos + req.payload_length, ring.outbound_size);
+                    const payload = ring.outbound_base[payload_pos..payload_end];
                     self.route(req_type, ring.sandbox_id, payload);
                 }
 

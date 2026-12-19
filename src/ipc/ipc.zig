@@ -63,6 +63,13 @@ pub const IpcMessageType = enum(u32) {
     net_close = 0x33,
 };
 
+/// Validate a wire msg_type discriminant. Out-of-range values (e.g. from a
+/// compromised sandbox peer) return null so callers drop the message instead
+/// of panicking on @enumFromInt under ReleaseSafe.
+pub fn msgTypeFromWire(raw: u32) ?IpcMessageType {
+    return std.enums.fromInt(IpcMessageType, raw);
+}
+
 /// IPC message header (cache-line aligned)
 pub const IpcHeader = extern struct {
     /// Message type
@@ -437,7 +444,7 @@ pub const IpcRouter = struct {
                 // Route message to appropriate channel
                 const channel = router.channels.get(header.target_id);
                 if (channel) |ch| {
-                    if (std.enums.fromInt(IpcMessageType, header.msg_type)) |msg_type| {
+                    if (msgTypeFromWire(header.msg_type)) |msg_type| {
                         ch.recv_ring.send(
                             msg_type,
                             header.source_id,
@@ -484,6 +491,60 @@ pub const IpcRouter = struct {
 // ============================================================================
 // Tests
 // ============================================================================
+
+test "msgTypeFromWire rejects out-of-range discriminants" {
+    try std.testing.expectEqual(IpcMessageType.execute, msgTypeFromWire(@intFromEnum(IpcMessageType.execute)).?);
+    try std.testing.expectEqual(@as(?IpcMessageType, null), msgTypeFromWire(0xFFFF));
+    try std.testing.expectEqual(@as(?IpcMessageType, null), msgTypeFromWire(0x07));
+}
+
+fn injectRawMessage(ring: *IpcRing, raw_type: u32, target_id: u64, payload: []const u8) void {
+    const head = ring.head.load(.acquire);
+    const slot = &ring.slots[head % ring.slots.len];
+    slot.header = .{
+        .msg_type = raw_type,
+        .payload_len = @intCast(payload.len),
+        .sequence = 1,
+        .source_id = 1,
+        .target_id = target_id,
+        .timestamp = 0,
+        .checksum = crc.Crc32.hash(payload),
+        .reserved = 0,
+    };
+    @memcpy(slot.payload[0..payload.len], payload);
+    slot.occupied.store(true, .release);
+    ring.head.store(head + 1, .release);
+}
+
+test "IpcRouter drops out-of-range msg_type and routes valid messages" {
+    var router = try IpcRouter.init(std.testing.allocator);
+    defer router.destroy();
+
+    var channel = try IpcChannel.create(1, 2, .{ .value = 1, .tier = 1 }, .{ .value = 2, .tier = 2 });
+    defer channel.destroy();
+    try router.registerChannel(7, &channel);
+    try router.start();
+
+    // Invalid discriminant from a compromised peer: must be dropped, not
+    // converted/panicked/misrouted.
+    injectRawMessage(router.inbound, 0xFFFF, 7, "bad!");
+    injectRawMessage(router.inbound, @intFromEnum(IpcMessageType.execute), 7, "good");
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+
+    // Poll briefly for the valid message to be routed.
+    var tries: usize = 0;
+    while (channel.recv_ring.available() == 0 and tries < 200_000) : (tries += 1) {
+        backoffWait(tries);
+    }
+    try std.testing.expect(channel.recv_ring.available() > 0);
+
+    const header = try channel.recv_ring.recv(std.testing.allocator, &buf);
+    try std.testing.expectEqual(@intFromEnum(IpcMessageType.execute), header.msg_type);
+    try std.testing.expectEqualSlices(u8, "good", buf.items);
+    try std.testing.expectEqual(@as(?IpcHeader, null), channel.recv_ring.tryRecv(std.testing.allocator, &buf));
+}
 
 test "IpcRing basic operations" {
     const ring = try IpcRing.create(8, .{ .value = 1, .tier = 1 }, .trusted, .untrusted);

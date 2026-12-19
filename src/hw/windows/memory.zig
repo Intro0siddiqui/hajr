@@ -45,7 +45,7 @@ pub fn memAlloc(size: usize) ![]align(page_size) u8 {
         MEM_COMMIT,
         PAGE_READWRITE,
     ) orelse return error.AllocationFailed;
-    return @as([*]align(page_size) u8, @ptrCast(@alignCast(ptr)))[0..size];
+    return @as([*]align(page_size) u8, @ptrCast(@alignCast(ptr)))[0..size]; // RULE-06-OK: size is the VirtualAlloc request length
 }
 
 /// Free a previously allocated memory region.

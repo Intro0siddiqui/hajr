@@ -395,7 +395,7 @@ pub const RecoveryManager = struct {
 
 /// Default memory unmapping function
 pub fn defaultUnmap(base: [*]align(std.heap.page_size_min) u8, size: usize) void {
-    hw.os.memFree(base[0..size]);
+    hw.os.memFree(base[0..size]); // RULE-06-OK: size is the mapping length by caller contract (ring metadata)
 }
 
 /// Default hardware key release function
@@ -451,6 +451,82 @@ pub const PoisonAwareRouter = struct {
         return self.base.poll();
     }
 };
+
+test "getRingPoisonCause falls back to unknown on out-of-range stored cause" {
+    var meta = std.mem.zeroes(PoisonableRingMetadata);
+    meta.poison_cause.store(9999, .release);
+    try std.testing.expectEqual(PoisonCause.unknown, getRingPoisonCause(&meta));
+
+    meta.poison_cause.store(@intFromEnum(PoisonCause.jit_escape), .release);
+    try std.testing.expectEqual(PoisonCause.jit_escape, getRingPoisonCause(&meta));
+
+    // Same fallback through ObservableRing.getPoisonCause.
+    var backing: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = undefined;
+    const ring = ObservableRing{
+        .metadata = &meta,
+        .base = &backing,
+        .size = backing.len,
+        .sandbox_id = 7,
+        .protection_key = 1,
+        .thread_handle = null,
+        .expected_sequence = 0,
+        .memory = @ptrCast(&backing),
+    };
+    meta.poison_cause.store(424242, .release);
+    try std.testing.expectEqual(PoisonCause.unknown, ring.getPoisonCause());
+}
+
+test "Tier0Observer falls back to unknown cause for out-of-range poison cause" {
+    const observer = try Tier0Observer.init(.{
+        .max_log_entries = 16,
+        .enable_kill_on_poison = true,
+    });
+    defer observer.destroy();
+
+    const CallbackState = struct {
+        var called: bool = false;
+        var called_cause: PoisonCause = .jit_escape;
+        fn onPoison(_: u64, cause: PoisonCause, _: PoisonRecord) void {
+            called = true;
+            called_cause = cause;
+        }
+    };
+    CallbackState.called = false;
+    CallbackState.called_cause = .jit_escape;
+    observer.on_poison_callback = CallbackState.onPoison;
+
+    var meta = std.mem.zeroes(PoisonableRingMetadata);
+    meta.sequence.store(3, .release);
+    // Bypass the typed poisonRing() API: a compromised peer wrote garbage here.
+    meta.poison_cause.store(9999, .release);
+    meta.poison_bit.store(true, .release);
+
+    var backing: [std.heap.page_size_min]u8 align(std.heap.page_size_min) = undefined;
+    var ring = ObservableRing{
+        .metadata = &meta,
+        .base = &backing,
+        .size = backing.len,
+        .sandbox_id = 99,
+        .protection_key = 1,
+        .thread_handle = null,
+        .expected_sequence = 0,
+        .memory = @ptrCast(&backing),
+    };
+    try observer.registerRing(&ring);
+
+    const detected = try observer.checkAllRings();
+    defer std.heap.page_allocator.free(detected);
+
+    try std.testing.expectEqual(@as(usize, 1), detected.len);
+    try std.testing.expectEqual(@as(u64, 99), detected[0]);
+    // Record synthesis goes through the validated getter: garbage cause
+    // becomes .unknown (no panic), the ring is still logged + reported, and
+    // the callback receives the safe fallback instead of a bogus discriminant.
+    try std.testing.expect(CallbackState.called);
+    try std.testing.expectEqual(PoisonCause.unknown, CallbackState.called_cause);
+    try std.testing.expectEqual(@as(usize, 1), observer.poison_log.items.len);
+    try std.testing.expectEqual(@intFromEnum(PoisonCause.unknown), observer.poison_log.items[0].cause);
+}
 
 test "Tier0Observer.checkAllRings detects poisoned rings and logs records" {
     const observer = try Tier0Observer.init(.{
