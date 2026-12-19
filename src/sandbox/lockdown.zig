@@ -69,7 +69,10 @@ pub fn sealDebug(process_type: ProcessType) LockdownError!void {
 
 export fn hajr_seal_process(process_type: u32) callconv(.c) void {
     if (std.c.getenv("HAJR_SEAL_DISABLE") != null) return;
-    const pt: ProcessType = ProcessType.fromInt(process_type);
+    const pt: ProcessType = std.enums.fromInt(ProcessType, process_type) orelse {
+        std.log.err("hajr: invalid process_type {d}, refusing to seal", .{process_type});
+        return;
+    };
     if (std.c.getenv("HAJR_SEAL_DEBUG") != null) {
         sealDebug(pt) catch |err| {
             logSealError(pt, err);
@@ -82,7 +85,10 @@ export fn hajr_seal_process(process_type: u32) callconv(.c) void {
 }
 
 export fn hajr_seal_process_debug(process_type: u32) callconv(.c) void {
-    const pt: ProcessType = ProcessType.fromInt(process_type);
+    const pt: ProcessType = std.enums.fromInt(ProcessType, process_type) orelse {
+        std.log.err("hajr: invalid process_type {d}, refusing to seal", .{process_type});
+        return;
+    };
     sealDebug(pt) catch |err| {
         logSealError(pt, err);
     };
@@ -105,9 +111,10 @@ test "lockdown config defaults" {
 }
 
 test "process type from int" {
-    try std.testing.expectEqual(ProcessType.web, ProcessType.fromInt(0));
-    try std.testing.expectEqual(ProcessType.network, ProcessType.fromInt(1));
-    try std.testing.expectEqual(ProcessType.gpu, ProcessType.fromInt(2));
+    try std.testing.expectEqual(ProcessType.web, ProcessType.fromInt(0).?);
+    try std.testing.expectEqual(ProcessType.network, ProcessType.fromInt(1).?);
+    try std.testing.expectEqual(ProcessType.gpu, ProcessType.fromInt(2).?);
+    try std.testing.expectEqual(@as(?ProcessType, null), ProcessType.fromInt(99));
 }
 
 test "android seal is unsupported and never marks the process sealed" {

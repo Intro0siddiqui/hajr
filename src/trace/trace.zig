@@ -99,7 +99,7 @@ pub fn setProcessKind(kind: ProcessKind) void {
 }
 
 pub fn getProcessKind() ProcessKind {
-    return @enumFromInt(current_process_kind.load(.acquire));
+    return std.enums.fromInt(ProcessKind, current_process_kind.load(.acquire)) orelse .unknown;
 }
 
 pub fn init(allocator: std.mem.Allocator) void {

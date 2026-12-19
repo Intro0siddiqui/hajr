@@ -1,5 +1,5 @@
 //! Hajr IPC - Inter-Sandbox Communication System
-//! 
+//!
 //! Implements high-performance, hardware-enforced IPC between sandbox tiers
 //! using lock-free ring buffers with sequence validation.
 
@@ -134,7 +134,7 @@ pub const IpcRing = struct {
     source_tier: SandboxTier,
     /// Target tier
     target_tier: SandboxTier,
-    
+
     /// Create a new IPC ring
     pub fn create(
         slot_count: usize,
@@ -155,16 +155,16 @@ pub const IpcRing = struct {
             .source_tier = source_tier,
             .target_tier = target_tier,
         };
-        
+
         // Initialize slots
         for (ring.slots) |*slot| {
             slot.occupied = atomic.Value(bool).init(false);
             @memset(&slot.payload, 0);
         }
-        
+
         return ring;
     }
-    
+
     /// Send a message (producer side)
     pub fn send(
         ring: *IpcRing,
@@ -176,7 +176,7 @@ pub const IpcRing = struct {
         if (payload.len > ring.slots[0].payload.len) {
             return error.PayloadTooLarge;
         }
-        
+
         // Reserve a slot via CAS only when capacity is available (prevents leaking head on RingFull)
         var head = ring.head.load(.acquire);
         var waited: usize = 0;
@@ -208,7 +208,7 @@ pub const IpcRing = struct {
             backoffWait(waited);
             waited += 1;
         }
-        
+
         // Fill slot
         const slot = &ring.slots[slot_idx];
         slot.header = .{
@@ -221,20 +221,20 @@ pub const IpcRing = struct {
             .checksum = crc.Crc32.hash(payload),
             .reserved = 0,
         };
-        
+
         @memcpy(slot.payload[0..payload.len], payload);
-        
+
         slot.occupied.store(true, .release);
     }
-    
+
     /// Receive a message (consumer side)
     pub fn recv(ring: *IpcRing, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) !IpcHeader {
         // Load current tail WITHOUT advancing yet — we must read the slot first
         const tail = ring.tail.load(.acquire);
         const slot_idx = tail % ring.slots.len;
-        
+
         const slot = &ring.slots[slot_idx];
-        
+
         // Wait for slot to be occupied
         var waited: usize = 0;
         while (!slot.occupied.load(.acquire)) {
@@ -244,7 +244,7 @@ pub const IpcRing = struct {
             backoffWait(waited);
             waited += 1;
         }
-        
+
         // Read header and payload BEFORE advancing tail
         const header = slot.header;
         if (header.payload_len > slot.payload.len) {
@@ -254,32 +254,32 @@ pub const IpcRing = struct {
         }
         try buf.resize(allocator, header.payload_len);
         @memcpy(buf.items[0..header.payload_len], slot.payload[0..header.payload_len]);
-        
+
         // Clear slot and mark free
         slot.occupied.store(false, .release);
-        
+
         // Advance tail AFTER data has been safely copied
         ring.tail.store(tail + 1, .release);
-        
+
         // Validate CRC32 checksum over payload
         const calculated = crc.Crc32.hash(buf.items[0..header.payload_len]);
         if (header.checksum != 0 and header.checksum != calculated) {
             return error.ChecksumMismatch;
         }
-        
+
         return header;
     }
-    
+
     /// Try to receive without blocking
     pub fn tryRecv(ring: *IpcRing, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) ?IpcHeader {
         const tail = ring.tail.load(.acquire);
         const slot_idx = tail % ring.slots.len;
-        
+
         const slot = &ring.slots[slot_idx];
         if (!slot.occupied.load(.acquire)) {
             return null;
         }
-        
+
         // Copy data before advancing tail
         const header = slot.header;
         if (header.payload_len > slot.payload.len) {
@@ -289,27 +289,27 @@ pub const IpcRing = struct {
         }
         buf.resize(allocator, header.payload_len) catch return null;
         @memcpy(buf.items[0..header.payload_len], slot.payload[0..header.payload_len]);
-        
+
         // Mark slot free then advance tail (non-blocking: store, not fetchAdd)
         slot.occupied.store(false, .release);
         ring.tail.store(tail + 1, .release);
-        
+
         // Validate CRC32 checksum over payload
         const calculated = crc.Crc32.hash(buf.items[0..header.payload_len]);
         if (header.checksum != 0 and header.checksum != calculated) {
             return null;
         }
-        
+
         return header;
     }
-    
+
     /// Get available message count
     pub fn available(ring: *const IpcRing) usize {
         const head_val = ring.head.load(.acquire);
         const tail_val = ring.tail.load(.acquire);
         return head_val - tail_val;
     }
-    
+
     /// Destroy ring
     pub fn destroy(ring: *IpcRing) void {
         if (ring.protection_key.is_dynamic) {
@@ -330,7 +330,7 @@ pub const IpcChannel = struct {
     local_id: u64,
     /// Remote sandbox ID
     remote_id: u64,
-    
+
     pub fn create(
         local_id: u64,
         remote_id: u64,
@@ -343,14 +343,14 @@ pub const IpcChannel = struct {
             .trusted, // Send from trusted tier
             .untrusted, // To untrusted tier
         );
-        
+
         const recv_ring = try IpcRing.create(
             RING_SLOTS,
             remote_key,
             .untrusted, // Receive from untrusted tier
             .trusted, // To trusted tier
         );
-        
+
         return IpcChannel{
             .send_ring = send_ring,
             .recv_ring = recv_ring,
@@ -358,7 +358,7 @@ pub const IpcChannel = struct {
             .remote_id = remote_id,
         };
     }
-    
+
     /// Send message to peer
     pub fn sendMsg(
         channel: *IpcChannel,
@@ -372,17 +372,17 @@ pub const IpcChannel = struct {
             payload,
         );
     }
-    
+
     /// Receive message from peer
     pub fn recvMsg(channel: *IpcChannel, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) !IpcHeader {
         return channel.recv_ring.recv(allocator, buf);
     }
-    
+
     /// Try to receive without blocking
     pub fn tryRecvMsg(channel: *IpcChannel, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) ?IpcHeader {
         return channel.recv_ring.tryRecv(allocator, buf);
     }
-    
+
     /// Destroy channel
     pub fn destroy(channel: *IpcChannel) void {
         channel.send_ring.destroy();
@@ -404,11 +404,11 @@ pub const IpcRouter = struct {
     shutdown: atomic.Value(bool),
     /// Allocator
     allocator: std.mem.Allocator,
-    
+
     pub fn init(allocator: std.mem.Allocator) !IpcRouter {
         const inbound = try IpcRing.create(RING_SLOTS, SandboxTier.trusted.getProtectionKey(), .root, .trusted);
         const outbound = try IpcRing.create(RING_SLOTS, SandboxTier.trusted.getProtectionKey(), .trusted, .root);
-        
+
         return IpcRouter{
             .channels = std.AutoHashMap(u64, *IpcChannel).init(allocator),
             .inbound = inbound,
@@ -418,31 +418,33 @@ pub const IpcRouter = struct {
             .allocator = allocator,
         };
     }
-    
+
     pub fn start(router: *IpcRouter) !void {
         if (router.thread != null) return;
         router.thread = try std.Thread.spawn(.{}, routerWorker, .{router});
     }
-    
+
     fn routerWorker(router: *IpcRouter) void {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(router.allocator);
-        
+
         var idle_iters: usize = 0;
         while (!router.shutdown.load(.acquire)) {
             if (router.inbound.available() > 0) {
                 idle_iters = 0;
                 const header = router.inbound.recv(router.allocator, &buf) catch continue;
-                
+
                 // Route message to appropriate channel
                 const channel = router.channels.get(header.target_id);
                 if (channel) |ch| {
-                    ch.recv_ring.send(
-                        @as(IpcMessageType, @enumFromInt(header.msg_type)),
-                        header.source_id,
-                        header.target_id,
-                        buf.items,
-                    ) catch {};
+                    if (std.enums.fromInt(IpcMessageType, header.msg_type)) |msg_type| {
+                        ch.recv_ring.send(
+                            msg_type,
+                            header.source_id,
+                            header.target_id,
+                            buf.items,
+                        ) catch {};
+                    }
                 }
             } else {
                 // Progressive backoff to avoid busy-waiting when idle
@@ -451,17 +453,17 @@ pub const IpcRouter = struct {
             }
         }
     }
-    
+
     /// Register a new channel
     pub fn registerChannel(router: *IpcRouter, sandbox_id: u64, channel: *IpcChannel) !void {
         try router.channels.put(sandbox_id, channel);
     }
-    
+
     /// Unregister a channel
     pub fn unregisterChannel(router: *IpcRouter, sandbox_id: u64) void {
         _ = router.channels.remove(sandbox_id);
     }
-    
+
     /// Shutdown the router
     pub fn shutdownRouter(router: *IpcRouter) void {
         router.shutdown.store(true, .release);
@@ -469,7 +471,7 @@ pub const IpcRouter = struct {
             thread.join();
         }
     }
-    
+
     /// Destroy router
     pub fn destroy(router: *IpcRouter) void {
         router.shutdownRouter();
@@ -479,7 +481,6 @@ pub const IpcRouter = struct {
     }
 };
 
-
 // ============================================================================
 // Tests
 // ============================================================================
@@ -487,15 +488,15 @@ pub const IpcRouter = struct {
 test "IpcRing basic operations" {
     const ring = try IpcRing.create(8, .{ .value = 1, .tier = 1 }, .trusted, .untrusted);
     defer ring.destroy();
-    
+
     // Test send
     const payload = "Hello, IPC!";
     try ring.send(.execute, 1, 2, payload);
-    
+
     // Test receive
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
-    
+
     const header = try ring.recv(std.testing.allocator, &buf);
     try std.testing.expect(header.msg_type == @intFromEnum(IpcMessageType.execute));
     try std.testing.expectEqualSlices(u8, payload, buf.items);
@@ -504,17 +505,17 @@ test "IpcRing basic operations" {
 test "IpcChannel bidirectional communication" {
     var channel = try IpcChannel.create(1, 2, .{ .value = 1, .tier = 1 }, .{ .value = 2, .tier = 2 });
     defer channel.destroy();
-    
+
     // Send message to the send ring
     const msg = "Test message";
     try channel.sendMsg(.execute, msg);
-    
+
     // In a single-threaded test there is no remote peer, so we read
     // directly from the send ring to verify the message was written correctly.
     // In production, the remote peer would read from send_ring and write to recv_ring.
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
-    
+
     const header = try channel.send_ring.recv(std.testing.allocator, &buf);
     try std.testing.expectEqual(@as(u32, @intFromEnum(IpcMessageType.execute)), header.msg_type);
     try std.testing.expectEqualSlices(u8, msg, buf.items);
@@ -523,15 +524,15 @@ test "IpcChannel bidirectional communication" {
 test "IpcRouter channel management" {
     var router = try IpcRouter.init(std.testing.allocator);
     defer router.destroy();
-    
+
     var channel = try IpcChannel.create(1, 2, .{ .value = 1, .tier = 1 }, .{ .value = 2, .tier = 2 });
     try router.registerChannel(1, &channel);
-    
+
     try std.testing.expect(router.channels.count() == 1);
-    
+
     router.unregisterChannel(1);
     try std.testing.expect(router.channels.count() == 0);
-    
+
     channel.destroy();
 }
 

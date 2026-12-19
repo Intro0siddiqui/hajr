@@ -84,7 +84,7 @@ pub fn isRingPoisoned(ring: *const PoisonableRingMetadata) bool {
 
 /// Get poison cause
 pub fn getRingPoisonCause(ring: *const PoisonableRingMetadata) PoisonCause {
-    return @enumFromInt(ring.poison_cause.load(.acquire));
+    return std.enums.fromInt(PoisonCause, ring.poison_cause.load(.acquire)) orelse .unknown;
 }
 
 // ============================================================================
@@ -188,7 +188,9 @@ pub const Tier0Observer = struct {
                 // Trigger kill if enabled
                 if (observer.config.enable_kill_on_poison) {
                     if (observer.on_poison_callback) |callback| {
-                        callback(ring.sandbox_id, @enumFromInt(record.cause), record);
+                        if (std.enums.fromInt(PoisonCause, record.cause)) |cause| {
+                            callback(ring.sandbox_id, cause, record);
+                        }
                     }
                 }
 
@@ -233,7 +235,7 @@ pub const ObservableRing = struct {
 
     /// Get poison cause
     pub fn getPoisonCause(ring: *const ObservableRing) PoisonCause {
-        return @enumFromInt(ring.metadata.poison_cause.load(.acquire));
+        return std.enums.fromInt(PoisonCause, ring.metadata.poison_cause.load(.acquire)) orelse .unknown;
     }
 };
 

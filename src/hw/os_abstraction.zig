@@ -391,8 +391,8 @@ pub const ProcessType = enum(u32) {
     network = 1,
     gpu = 2,
 
-    pub fn fromInt(value: u32) ProcessType {
-        return @enumFromInt(value);
+    pub fn fromInt(value: u32) ?ProcessType {
+        return std.enums.fromInt(ProcessType, value);
     }
 };
 

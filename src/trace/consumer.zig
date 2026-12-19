@@ -9,7 +9,7 @@ const windows = hw.windows;
 const ProcessKind = trace.ProcessKind;
 
 fn eventKindName(kind: u8) []const u8 {
-    const e: trace.TraceEventKind = @enumFromInt(kind);
+    const e: trace.TraceEventKind = std.enums.fromInt(trace.TraceEventKind, kind) orelse return "unknown";
     return switch (e) {
         .ring_send => "ring_send",
         .ring_recv => "ring_recv",
@@ -29,7 +29,7 @@ fn eventKindName(kind: u8) []const u8 {
 }
 
 fn processKindName(proc: u8) []const u8 {
-    const p: ProcessKind = @enumFromInt(proc);
+    const p: ProcessKind = std.enums.fromInt(ProcessKind, proc) orelse return "unknown";
     return switch (p) {
         .unknown => "unknown",
         .ui_process => "ui_process",
@@ -70,7 +70,7 @@ pub fn drainLoop(tr: *trace.TraceRing, path: [*:0]const u8) void {
     var resolved_path: []const u8 = undefined;
 
     if (std.mem.indexOf(u8, path_slice, "%d")) |idx| {
-        resolved_path = std.fmt.bufPrint(&resolved_path_buf, "{s}{s}.{d}{s}", .{ path_slice[0..idx], kind_tag, pid, path_slice[idx + 2..] }) catch path_slice;
+        resolved_path = std.fmt.bufPrint(&resolved_path_buf, "{s}{s}.{d}{s}", .{ path_slice[0..idx], kind_tag, pid, path_slice[idx + 2 ..] }) catch path_slice;
     } else if (std.mem.lastIndexOfScalar(u8, path_slice, '.')) |dot_idx| {
         resolved_path = std.fmt.bufPrint(&resolved_path_buf, "{s}.{s}.{d}{s}", .{ path_slice[0..dot_idx], kind_tag, pid, path_slice[dot_idx..] }) catch path_slice;
     } else {

@@ -18,7 +18,7 @@
 //!   preventing cross-pool mixups and raw-pointer dangling.
 //! - `UnsealedMemfd` / `SealedMemfd`: distinct zero-cost nominal typestates
 //!   (`SealedMemfd` is an open `enum(i32)` blocking struct-literal construction
-//!   and in-place field mutation; explicit `@enumFromInt`/`@bitCast` remains
+//!   and in-place field mutation; explicit `std.enums.fromInt`/`@bitCast` remains
 //!   greppable) requiring Linux `F_SEAL_SHRINK | F_SEAL_WRITE` verification
 //!   before a descriptor can be treated as safe to `mmap`.
 
@@ -425,7 +425,7 @@ pub const UnsealedMemfd = struct {
 /// Defined as an open `enum(i32)` so direct struct-literal construction
 /// (`SealedMemfd{ .fd = x }`) and in-place field mutation (`s.fd = bad`) are
 /// rejected at compile time. This enforces nominal typestate against accidental
-/// misuse; explicit `@enumFromInt`/`@bitCast` conversions remain statically
+/// misuse; explicit `std.enums.fromInt`/`@bitCast` conversions remain statically
 /// greppable.
 pub const SealedMemfd = enum(i32) {
     _,
@@ -451,7 +451,7 @@ pub const SealedMemfd = enum(i32) {
         if ((rc & REQUIRED_MEMFD_SEALS) != REQUIRED_MEMFD_SEALS) {
             return error.Unsealed;
         }
-        return @enumFromInt(fd);
+        return std.enums.fromInt(SealedMemfd, fd) orelse return error.InvalidFd;
     }
 
     pub fn rawFd(self: SealedMemfd) i32 {
