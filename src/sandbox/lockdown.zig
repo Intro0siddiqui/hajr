@@ -46,42 +46,45 @@ fn logSealError(process_type: ProcessType, err: anyerror) void {
 }
 
 pub fn seal(process_type: ProcessType) LockdownError!void {
-    if (locked.load(.acquire)) return;
+    if (locked.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
 
     hw.os.sealProcess(process_type, false) catch |err| {
+        locked.store(false, .release);
         logSealError(process_type, err);
         return err;
     };
-
-    locked.store(true, .release);
 }
 
 pub fn sealDebug(process_type: ProcessType) LockdownError!void {
-    if (locked.load(.acquire)) return;
+    if (locked.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
 
     hw.os.sealProcess(process_type, true) catch |err| {
+        locked.store(false, .release);
         logSealError(process_type, err);
         return err;
     };
-
-    locked.store(true, .release);
 }
 
-export fn hajr_seal_process(process_type: u32) callconv(.c) void {
-    if (std.c.getenv("HAJR_SEAL_DISABLE") != null) return;
+export fn hajr_seal_process(process_type: u32) callconv(.c) i32 {
+    if (comptime builtin.mode == .debug) {
+        if (std.c.getenv("HAJR_SEAL_DISABLE") != null) return 0;
+    }
     const pt: ProcessType = std.enums.fromInt(ProcessType, process_type) orelse {
         std.log.err("hajr: invalid process_type {d}, refusing to seal", .{process_type});
-        return;
+        return -1;
     };
     if (std.c.getenv("HAJR_SEAL_DEBUG") != null) {
         sealDebug(pt) catch |err| {
             logSealError(pt, err);
+            return -2;
         };
-        return;
+        return 0;
     }
     seal(pt) catch |err| {
         logSealError(pt, err);
+        return -2;
     };
+    return 0;
 }
 
 export fn hajr_seal_process_debug(process_type: u32) callconv(.c) void {

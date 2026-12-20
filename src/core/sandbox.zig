@@ -456,7 +456,6 @@ pub const Arena = struct {
 
     /// Destroy the arena
     pub fn destroy(arena: *Arena) void {
-        arena.protection_key.deinit();
         hw.os.memFree(arena.memory);
     }
 };
@@ -513,9 +512,11 @@ pub const Message = struct {
         target_id: u64,
         payload: []const u8,
         sequence: u64,
-    ) Message {
+    ) !Message {
         const timestamp = hw.posix_io.monotonicTimestamp();
-        const length = @as(u32, @intCast(@sizeOf(MessageHeader) + payload.len));
+        const total = std.math.add(usize, @sizeOf(MessageHeader), payload.len) catch return error.MessageTooLarge;
+        if (total > std.math.maxInt(u32)) return error.MessageTooLarge;
+        const length: u32 = @intCast(total);
 
         return Message{
             .header = .{
@@ -695,15 +696,24 @@ pub const SandboxManager = struct {
     /// Handle sandbox fault and trigger recovery
     pub fn handleFault(manager: *SandboxManager, sandbox_id: u64) !void {
         const ctx = manager.sandboxes.get(sandbox_id) orelse return error.SandboxNotFound;
+        const tier = ctx.tier;
 
         ctx.fault();
 
         if (manager.config.crash_recovery_enabled) {
-            // Terminate and recreate
+            // Remove old entry, terminate, and free old context before recreating
+            _ = manager.sandboxes.remove(sandbox_id);
             ctx.terminate();
+            manager.allocator.destroy(ctx);
 
-            // Create new instance
-            const new_ctx = try manager.createSandbox(ctx.tier);
+            // Create new instance and re-key it under sandbox_id (no duplicate entry)
+            const new_ctx = try manager.createSandbox(tier);
+            errdefer {
+                new_ctx.terminate();
+                manager.allocator.destroy(new_ctx);
+            }
+            _ = manager.sandboxes.remove(new_ctx.id);
+            new_ctx.id = sandbox_id;
             new_ctx.start();
 
             try manager.sandboxes.put(sandbox_id, new_ctx);
@@ -770,7 +780,7 @@ test "SandboxManager create and manage sandboxes" {
 
 test "Message serialization" {
     const payload = "Test payload";
-    const msg = Message.create(.execute, 1, 2, @as([]const u8, payload), 42);
+    const msg = try Message.create(.execute, 1, 2, @as([]const u8, payload), 42);
 
     var buf: [1024]u8 align(@alignOf(MessageHeader)) = undefined;
     try msg.serialize(&buf);
@@ -783,7 +793,7 @@ test "Message serialization" {
 
 test "Message deserialization detects payload tampering" {
     const payload = "Integrity checked payload";
-    const msg = Message.create(.execute, 1, 2, payload, 99);
+    const msg = try Message.create(.execute, 1, 2, payload, 99);
 
     var buf: [256]u8 align(@alignOf(MessageHeader)) = undefined;
     try msg.serialize(&buf);

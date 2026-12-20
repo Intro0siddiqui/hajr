@@ -184,12 +184,14 @@ pub const IpcRing = struct {
             return error.PayloadTooLarge;
         }
 
-        // Reserve a slot via CAS only when capacity is available (prevents leaking head on RingFull)
+        // Reserve a slot via CAS only when capacity is available and the target slot
+        // is already marked free (prevents permanently wedging head/slots on RingFull).
         var head = ring.head.load(.acquire);
         var waited: usize = 0;
         while (true) {
             const tail = ring.tail.load(.acquire);
-            if (head -% tail >= ring.slots.len) {
+            const slot_candidate = head % ring.slots.len;
+            if (head -% tail >= ring.slots.len or ring.slots[slot_candidate].occupied.load(.acquire)) {
                 if (waited >= MAX_WAIT_ITERS) {
                     return error.RingFull;
                 }
@@ -205,16 +207,6 @@ pub const IpcRing = struct {
             }
         }
         const slot_idx = head % ring.slots.len;
-
-        // Wait for slot to be marked free by consumer
-        waited = 0;
-        while (ring.slots[slot_idx].occupied.load(.acquire)) {
-            if (waited >= MAX_WAIT_ITERS) {
-                return error.RingFull;
-            }
-            backoffWait(waited);
-            waited += 1;
-        }
 
         // Fill slot
         const slot = &ring.slots[slot_idx];
@@ -256,7 +248,7 @@ pub const IpcRing = struct {
         const header = slot.header;
         if (header.payload_len > slot.payload.len) {
             slot.occupied.store(false, .release);
-            ring.tail.store(tail + 1, .release);
+            ring.tail.store(tail +% 1, .release);
             return error.PayloadTooLarge;
         }
         try buf.resize(allocator, header.payload_len);
@@ -266,11 +258,11 @@ pub const IpcRing = struct {
         slot.occupied.store(false, .release);
 
         // Advance tail AFTER data has been safely copied
-        ring.tail.store(tail + 1, .release);
+        ring.tail.store(tail +% 1, .release);
 
-        // Validate CRC32 checksum over payload
+        // Validate CRC32 checksum over payload unconditionally
         const calculated = crc.Crc32.hash(buf.items[0..header.payload_len]);
-        if (header.checksum != 0 and header.checksum != calculated) {
+        if (header.checksum != calculated) {
             return error.ChecksumMismatch;
         }
 
@@ -291,7 +283,7 @@ pub const IpcRing = struct {
         const header = slot.header;
         if (header.payload_len > slot.payload.len) {
             slot.occupied.store(false, .release);
-            ring.tail.store(tail + 1, .release);
+            ring.tail.store(tail +% 1, .release);
             return null;
         }
         buf.resize(allocator, header.payload_len) catch return null;
@@ -299,11 +291,11 @@ pub const IpcRing = struct {
 
         // Mark slot free then advance tail (non-blocking: store, not fetchAdd)
         slot.occupied.store(false, .release);
-        ring.tail.store(tail + 1, .release);
+        ring.tail.store(tail +% 1, .release);
 
-        // Validate CRC32 checksum over payload
+        // Validate CRC32 checksum over payload unconditionally
         const calculated = crc.Crc32.hash(buf.items[0..header.payload_len]);
-        if (header.checksum != 0 and header.checksum != calculated) {
+        if (header.checksum != calculated) {
             return null;
         }
 
@@ -314,7 +306,7 @@ pub const IpcRing = struct {
     pub fn available(ring: *const IpcRing) usize {
         const head_val = ring.head.load(.acquire);
         const tail_val = ring.tail.load(.acquire);
-        return head_val - tail_val;
+        return @as(usize, @intCast(head_val -% tail_val));
     }
 
     /// Destroy ring

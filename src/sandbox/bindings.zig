@@ -272,17 +272,19 @@ export fn __zawra_ring_read(out_ext_buf: *JSCExternalBuffer) callconv(.c) i32 {
     const meta = config.inbound_meta;
 
     if (meta.poison_bit.load(.acquire)) return -2; // Poisoned
+    if (config.inbound_size == 0 or (config.inbound_size & (config.inbound_size - 1)) != 0) return -3;
 
     const read_idx = meta.read_index.load(.acquire);
     const write_idx = meta.write_index.load(.acquire);
 
-    if (read_idx >= write_idx) return 0; // Empty
+    const available = write_idx -% read_idx;
+    if (available == 0) return 0; // Empty
+    if (available > config.inbound_size) return -3; // Corrupt indices
 
-    const available = write_idx - read_idx;
-    const read_pos = read_idx & (config.inbound_size - 1);
+    const read_pos: usize = @intCast(read_idx & (config.inbound_size - 1));
 
     // Strict length boundary: Limit to contiguous memory chunk to ensure safe zero-copy mapping
-    const contiguous_len = @min(available, config.inbound_size - read_pos);
+    const contiguous_len = @min(@as(usize, @intCast(available)), config.inbound_size - read_pos);
 
     // Pass the memory-mapped ring pointer directly to the JS engine.
     const raw_ptr: [*]u8 = @ptrFromInt(@intFromPtr(config.inbound_base) + read_pos);
@@ -302,7 +304,10 @@ export fn __zawra_ring_commit_read(bytes_consumed: u64) callconv(.c) void {
     const config = g_ffi_config orelse return;
     const meta = config.inbound_meta;
     const current = meta.read_index.load(.acquire);
-    meta.read_index.store(current + bytes_consumed, .release);
+    const write_idx = meta.write_index.load(.acquire);
+    const available = write_idx -% current;
+    if (available > config.inbound_size or bytes_consumed > available) return;
+    meta.read_index.store(current +% bytes_consumed, .release);
 }
 
 // ============================================================================
@@ -323,7 +328,7 @@ pub const C_HardenedRingBuffer = extern struct {
 };
 
 export fn hajr_ring_init(
-    buffer: [*]u8,
+    buffer: ?[*]u8,
     buffer_len: usize,
     size: usize,
     key_value: u32,
@@ -331,13 +336,18 @@ export fn hajr_ring_init(
 ) callconv(.c) ?*C_HardenedRingBuffer {
     trace.init(std.heap.c_allocator);
 
-    // Validate size is power-of-two (required for bitwise AND modulo)
+    const buf = buffer orelse return null;
+    if (@intFromPtr(buf) % @alignOf(RingMetadata) != 0) return null;
+
+    // Validate size is power-of-two (required for bitwise AND modulo) and fits in buffer_len
     if (size == 0 or (size & (size - 1)) != 0) return null;
+    const required_len = std.math.add(usize, sandbox.RingConfig.METADATA_SIZE, size) catch return null;
+    if (buffer_len < required_len) return null;
 
     const allocator = std.heap.c_allocator;
     const c_ring = allocator.create(C_HardenedRingBuffer) catch return null;
 
-    const metadata = @as(*RingMetadata, @ptrCast(@alignCast(buffer)));
+    const metadata = @as(*RingMetadata, @ptrCast(@alignCast(buf)));
     metadata.write_index.store(0, .release);
     metadata.read_index.store(0, .release);
     metadata.sequence.store(0, .release);
@@ -356,10 +366,10 @@ export fn hajr_ring_init(
     }
 
     c_ring.* = .{
-        .memory_ptr = buffer,
+        .memory_ptr = buf,
         .memory_len = buffer_len,
         .metadata_ptr = metadata,
-        .data_ptr = @ptrFromInt(@intFromPtr(buffer) + sandbox.RingConfig.METADATA_SIZE),
+        .data_ptr = @ptrFromInt(@intFromPtr(buf) + sandbox.RingConfig.METADATA_SIZE),
         .size = size,
         .key_val = key_value,
         .tier_val = tier_value,
@@ -369,7 +379,7 @@ export fn hajr_ring_init(
 }
 
 export fn hajr_ring_map(
-    buffer: [*]u8,
+    buffer: ?[*]u8,
     buffer_len: usize,
     size: usize,
     key_value: u32,
@@ -379,7 +389,7 @@ export fn hajr_ring_map(
 }
 
 export fn hajr_ring_map_with_signal(
-    buffer: [*]u8,
+    buffer: ?[*]u8,
     buffer_len: usize,
     size: usize,
     key_value: u32,
@@ -388,17 +398,22 @@ export fn hajr_ring_map_with_signal(
 ) callconv(.c) ?*C_HardenedRingBuffer {
     trace.init(std.heap.c_allocator);
 
-    // Validate size is power-of-two (required for bitwise AND modulo)
+    const buf = buffer orelse return null;
+    if (@intFromPtr(buf) % @alignOf(RingMetadata) != 0) return null;
+
+    // Validate size is power-of-two (required for bitwise AND modulo) and fits in buffer_len
     if (size == 0 or (size & (size - 1)) != 0) return null;
+    const required_len = std.math.add(usize, sandbox.RingConfig.METADATA_SIZE, size) catch return null;
+    if (buffer_len < required_len) return null;
 
     const allocator = std.heap.c_allocator;
     const c_ring = allocator.create(C_HardenedRingBuffer) catch return null;
-    const metadata = @as(*RingMetadata, @ptrCast(@alignCast(buffer)));
+    const metadata = @as(*RingMetadata, @ptrCast(@alignCast(buf)));
     c_ring.* = .{
-        .memory_ptr = buffer,
+        .memory_ptr = buf,
         .memory_len = buffer_len,
         .metadata_ptr = metadata,
-        .data_ptr = @ptrFromInt(@intFromPtr(buffer) + sandbox.RingConfig.METADATA_SIZE),
+        .data_ptr = @ptrFromInt(@intFromPtr(buf) + sandbox.RingConfig.METADATA_SIZE),
         .size = size,
         .key_val = key_value,
         .tier_val = tier_value,
@@ -430,13 +445,16 @@ export fn hajr_ring_free(c_ring: ?*C_HardenedRingBuffer) callconv(.c) void {
 
 export fn hajr_ring_write(
     c_ring: ?*C_HardenedRingBuffer,
-    data: [*]const u8,
+    data: ?[*]const u8,
     length: usize,
 ) callconv(.c) i32 {
     const ring = c_ring orelse return -1;
     const meta = ring.metadata_ptr;
 
     if (meta.poison_bit.load(.acquire)) return -2;
+    if (ring.size == 0 or (ring.size & (ring.size - 1)) != 0) return -3;
+    if (length == 0) return 1;
+    const src = data orelse return -1;
 
     const write_idx = meta.write_index.load(.acquire);
     const read_idx = meta.read_index.load(.acquire);
@@ -454,10 +472,10 @@ export fn hajr_ring_write(
     const first_len = @min(length, ring.size - write_pos);
     const second_len = @min(if (first_len < length) length - first_len else @as(usize, 0), ring.size);
 
-    @memcpy(ring.data_ptr[write_pos .. write_pos + first_len], data[0..first_len]);
+    @memcpy(ring.data_ptr[write_pos .. write_pos + first_len], src[0..first_len]);
 
     if (first_len < length) {
-        @memcpy(ring.data_ptr[0..second_len], data[first_len..length]);
+        @memcpy(ring.data_ptr[0..second_len], src[first_len..length]);
     }
 
     meta.write_index.store(write_idx +% length, .release);
@@ -600,6 +618,11 @@ export fn hajr_ring_get_signal_fd(c_ring: ?*C_HardenedRingBuffer) callconv(.c) i
 var g_other_pidfd: i32 = -1;
 
 export fn hajr_ipc_set_other_pidfd(pidfd: i32) callconv(.c) void {
+    if (g_other_pidfd != -1 and g_other_pidfd != pidfd) {
+        if (comptime builtin.os.tag != .windows) {
+            _ = std.posix.system.close(g_other_pidfd);
+        }
+    }
     g_other_pidfd = pidfd;
 }
 
@@ -720,14 +743,18 @@ export fn Zawra_Hajr_SignalEventLoop() callconv(.c) void {
 }
 
 export fn __hajr_create_anonymous_ring(data_size: usize) callconv(.c) u64 {
+    const total_size = std.math.add(usize, sandbox.RingConfig.METADATA_SIZE, data_size) catch return std.math.maxInt(u64);
     if (comptime builtin.os.tag == .linux) {
         const name_ptr = @intFromPtr("hajr-ring");
         const fd = std.os.linux.syscall2(.memfd_create, name_ptr, std.os.linux.MFD.CLOEXEC);
-        if (fd < 0) return std.math.maxInt(u64);
+        if (std.os.linux.errno(fd) != .SUCCESS) return std.math.maxInt(u64);
         // data_size is the ring data portion (must be power-of-two).
         // Total allocation = METADATA_SIZE + data_size.
-        const total_size = sandbox.RingConfig.METADATA_SIZE + data_size;
-        _ = std.os.linux.syscall2(.ftruncate, @as(usize, @intCast(fd)), total_size);
+        const trunc_rc = std.os.linux.syscall2(.ftruncate, @as(usize, @intCast(fd)), total_size);
+        if (std.os.linux.errno(trunc_rc) != .SUCCESS) {
+            _ = std.os.linux.syscall1(.close, @as(usize, @intCast(fd)));
+            return std.math.maxInt(u64);
+        }
         return @as(u64, @intCast(fd));
     } else if (comptime builtin.os.tag == .macos) {
         const pid = std.posix.system.getpid();
@@ -742,11 +769,12 @@ export fn __hajr_create_anonymous_ring(data_size: usize) callconv(.c) u64 {
         // Immediately unlink from namespace so it acts as an anonymous shared memory object.
         _ = darwin.shm_unlink(name_slice.ptr);
 
-        const total_size = sandbox.RingConfig.METADATA_SIZE + data_size;
-        _ = darwin.ftruncate(fd, @as(i64, @intCast(total_size)));
+        if (darwin.ftruncate(fd, @as(i64, @intCast(total_size))) != 0) {
+            _ = darwin.close(fd);
+            return std.math.maxInt(u64);
+        }
         return @as(u64, @intCast(fd));
     } else if (comptime builtin.os.tag == .windows) {
-        const total_size = sandbox.RingConfig.METADATA_SIZE + data_size;
         // Embed the creating PID in the id: the mapping name is derived from
         // the id alone, so this keeps names unique across concurrently running
         // processes while remaining transportable as a single u64.
@@ -889,6 +917,14 @@ export fn __hajr_map_anonymous_ring_ex(id: u64, signal_fd: i32) callconv(.c) ?*a
         mmap_ptr = mmap_slice.ptr;
     }
 
+    if (buffer_len <= sandbox.RingConfig.METADATA_SIZE) {
+        if (comptime builtin.os.tag == .windows) {
+            _ = win32.UnmapViewOfFile(@ptrCast(mmap_ptr));
+        } else {
+            std.posix.munmap(@alignCast(mmap_ptr[0..buffer_len])); // RULE-06-OK: buffer_len is the mmap length passed above
+        }
+        return null;
+    }
     const ring_size = buffer_len - sandbox.RingConfig.METADATA_SIZE;
 
     // Validate ring_size is power-of-two (required for bitwise AND modulo)
@@ -1046,6 +1082,9 @@ export fn hajr_spawn_compartment(
     if (comptime builtin.os.tag == .linux and !hw.os.isAndroid()) {
         const res = std.os.linux.syscall2(.pidfd_open, pid, 0);
         if (std.os.linux.errno(res) == .SUCCESS) {
+            if (g_other_pidfd != -1) {
+                _ = std.posix.system.close(g_other_pidfd);
+            }
             g_other_pidfd = @intCast(res);
         }
     }
@@ -1092,27 +1131,35 @@ pub fn crc32Calculate(data: []const u8) u32 {
 }
 
 /// C FFI: Calculate CRC32 checksum of a buffer
-export fn hajr_crc32(data: [*]const u8, length: usize) callconv(.c) u32 {
-    return crc32Calculate(data[0..length]); // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
+export fn hajr_crc32(data: ?[*]const u8, length: usize) callconv(.c) u32 {
+    if (length == 0) return crc32Calculate(&.{});
+    const ptr = data orelse return 0;
+    return crc32Calculate(ptr[0..length]); // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
 }
 
 /// C FFI: Calculate CRC32 of IPC message (header + payload)
 export fn hajr_ipc_message_checksum(
-    header: [*]const u8,
+    header: ?[*]const u8,
     header_len: usize,
-    payload: [*]const u8,
+    payload: ?[*]const u8,
     payload_len: usize,
 ) callconv(.c) u32 {
     var crc: u32 = 0xFFFFFFFF;
 
     // Hash header
-    for (header[0..header_len]) |byte| { // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
-        crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
+    if (header_len > 0) {
+        const hdr_ptr = header orelse return 0;
+        for (hdr_ptr[0..header_len]) |byte| { // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
+            crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
+        }
     }
 
     // Hash payload
-    for (payload[0..payload_len]) |byte| { // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
-        crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
+    if (payload_len > 0) {
+        const pay_ptr = payload orelse return 0;
+        for (pay_ptr[0..payload_len]) |byte| { // RULE-06-OK: caller-owned C buffer; length is the C caller's contract
+            crc = (crc >> 8) ^ crc32_table[(crc ^ byte) & 0xFF];
+        }
     }
 
     return crc ^ 0xFFFFFFFF;
@@ -1120,12 +1167,13 @@ export fn hajr_ipc_message_checksum(
 
 /// C FFI: Verify IPC message checksum
 export fn hajr_ipc_verify_checksum(
-    header: [*]const u8,
+    header: ?[*]const u8,
     header_len: usize,
-    payload: [*]const u8,
+    payload: ?[*]const u8,
     payload_len: usize,
     expected_checksum: u32,
 ) callconv(.c) bool {
+    if ((header_len > 0 and header == null) or (payload_len > 0 and payload == null)) return false;
     const actual = hajr_ipc_message_checksum(header, header_len, payload, payload_len);
     return actual == expected_checksum;
 }

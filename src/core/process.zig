@@ -113,6 +113,8 @@ pub fn spawnCompartment(
         const res_pipe = std.os.linux.pipe2(&status_pipe, .{ .CLOEXEC = true });
         const pipe_ok = (std.os.linux.errno(res_pipe) == .SUCCESS);
 
+        const parent_pid = std.os.linux.syscall0(.getpid);
+
         // On Linux, we use namespaces and MPK
         const res_fork = std.os.linux.syscall0(.fork);
         if (std.os.linux.errno(res_fork) != .SUCCESS) {
@@ -133,6 +135,9 @@ pub fn spawnCompartment(
             // Kill this intermediate child if the UIProcess dies.
             // PR_SET_PDEATHSIG = 1, SIGKILL = 9
             _ = std.os.linux.syscall2(.prctl, 1, 9);
+            if (std.os.linux.syscall0(.getppid) != parent_pid) {
+                hw.os.exitProcess(1);
+            }
 
             // Capture UID/GID BEFORE entering user namespace (inside new ns, getuid returns 65534)
             const parent_uid = std.os.linux.syscall0(.getuid);
@@ -152,6 +157,7 @@ pub fn spawnCompartment(
                     _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_msg2.ptr), err_msg2.len);
                     hw.os.exitProcess(1);
                 }
+                isolateMountNamespace();
             } else {
                 // Write /proc/self/setgroups "deny" (required before gid_map)
                 const fd_sg = std.os.linux.syscall4(.openat, @as(usize, @bitCast(@as(isize, -100))), @intFromPtr("/proc/self/setgroups"), @as(usize, 1), 0); // AT_FDCWD, O_WRONLY
@@ -253,6 +259,7 @@ pub fn spawnCompartment(
                     _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_msg.ptr), err_msg.len);
                     hw.os.exitProcess(1);
                 }
+                isolateMountNamespace();
             }
 
             // Fork again so the grandchild becomes PID 1 in the new PID namespace.
@@ -334,6 +341,9 @@ pub fn spawnCompartment(
             // === PID 2 Child ===
             // Kill PID 2 if PID 1 supervisor dies.
             _ = std.os.linux.syscall2(.prctl, 1, 9); // PR_SET_PDEATHSIG=1, SIGKILL=9
+            if (std.os.linux.syscall0(.getppid) != 1) {
+                hw.os.exitProcess(1);
+            }
 
             // Explicitly close write end of status pipe in PID 2 before execve
             if (pipe_ok) {
@@ -481,6 +491,44 @@ pub fn spawnCompartment(
             // On POSIX, child.id is a PID (optional)
             return @intCast(child.id orelse 0);
         }
+    }
+}
+
+/// Async-signal-safe mount namespace isolation (Linux only):
+/// 1. Remount `/` recursively private so mounts do not propagate to/from host.
+/// 2. Mount a private tmpfs (`nosuid,nodev,noexec,mode=0700`) over `/tmp`.
+/// Best-effort: logs a warning and continues if restricted by kernel/user-ns policy.
+fn isolateMountNamespace() void {
+    const MS_NOSUID: usize = 2;
+    const MS_NODEV: usize = 4;
+    const MS_NOEXEC: usize = 8;
+    const MS_REC: usize = 16384;
+    const MS_PRIVATE: usize = 1 << 18;
+
+    const rc_priv = std.os.linux.syscall5(
+        .mount,
+        0,
+        @intFromPtr("/"),
+        0,
+        MS_REC | MS_PRIVATE,
+        0,
+    );
+    if (std.os.linux.errno(rc_priv) != .SUCCESS) {
+        const msg = "[HAJR-CHILD] WARNING: mount(/, MS_REC|MS_PRIVATE) failed, continuing...\n";
+        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
+    }
+
+    const rc_tmp = std.os.linux.syscall5(
+        .mount,
+        @intFromPtr("tmpfs"),
+        @intFromPtr("/tmp"),
+        @intFromPtr("tmpfs"),
+        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        @intFromPtr("mode=0700"),
+    );
+    if (std.os.linux.errno(rc_tmp) != .SUCCESS) {
+        const msg = "[HAJR-CHILD] WARNING: private /tmp tmpfs mount failed, continuing...\n";
+        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
     }
 }
 
