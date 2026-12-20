@@ -114,6 +114,7 @@ pub fn spawnCompartment(
         const pipe_ok = (std.os.linux.errno(res_pipe) == .SUCCESS);
 
         const parent_pid = std.os.linux.syscall0(.getpid);
+        const is_network_process = (std.mem.indexOf(u8, path, "NetworkProcess") != null);
 
         // On Linux, we use namespaces and MPK
         const res_fork = std.os.linux.syscall0(.fork);
@@ -150,8 +151,14 @@ pub fn spawnCompartment(
                 const err_msg = "[HAJR-CHILD] WARNING: CLONE_NEWUSER failed, trying fallback without user namespace...\n";
                 _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_msg.ptr), err_msg.len);
                 // Fallback: try without user namespace (requires root)
-                const fallback_flags: u32 = std.os.linux.CLONE.NEWNS | std.os.linux.CLONE.NEWPID;
-                const res_fallback = std.os.linux.syscall1(.unshare, fallback_flags);
+                var fallback_flags: u32 = std.os.linux.CLONE.NEWNS | std.os.linux.CLONE.NEWPID | std.os.linux.CLONE.NEWIPC | std.os.linux.CLONE.NEWUTS;
+                if (!is_network_process) fallback_flags |= std.os.linux.CLONE.NEWNET;
+                var res_fallback = std.os.linux.syscall1(.unshare, fallback_flags);
+                if (std.os.linux.errno(res_fallback) != .SUCCESS) {
+                    const err_msg_fb = "[HAJR-CHILD] WARNING: extended namespace unshare failed, falling back to NEWNS|NEWPID\n";
+                    _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_msg_fb.ptr), err_msg_fb.len);
+                    res_fallback = std.os.linux.syscall1(.unshare, std.os.linux.CLONE.NEWNS | std.os.linux.CLONE.NEWPID);
+                }
                 if (std.os.linux.errno(res_fallback) != .SUCCESS) {
                     const err_msg2 = "[HAJR-CHILD] FATAL: unshare failed (need root or user namespaces)\n";
                     _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_msg2.ptr), err_msg2.len);
@@ -251,9 +258,15 @@ pub fn spawnCompartment(
                     }
                 }
 
-                // Now create mount and PID namespaces (succeeds because we have CAP_SYS_ADMIN in user ns)
-                const ns_flags: u32 = std.os.linux.CLONE.NEWNS | std.os.linux.CLONE.NEWPID;
-                const res_ns = std.os.linux.syscall1(.unshare, ns_flags);
+                // Now create mount, PID, IPC, UTS (and NET for non-network) namespaces
+                var ns_flags: u32 = std.os.linux.CLONE.NEWNS | std.os.linux.CLONE.NEWPID | std.os.linux.CLONE.NEWIPC | std.os.linux.CLONE.NEWUTS;
+                if (!is_network_process) ns_flags |= std.os.linux.CLONE.NEWNET;
+                var res_ns = std.os.linux.syscall1(.unshare, ns_flags);
+                if (std.os.linux.errno(res_ns) != .SUCCESS) {
+                    const err_msg_fb = "[HAJR-CHILD] WARNING: extended namespace unshare failed, falling back to NEWNS|NEWPID\n";
+                    _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_msg_fb.ptr), err_msg_fb.len);
+                    res_ns = std.os.linux.syscall1(.unshare, std.os.linux.CLONE.NEWNS | std.os.linux.CLONE.NEWPID);
+                }
                 if (std.os.linux.errno(res_ns) != .SUCCESS) {
                     const err_msg = "[HAJR-CHILD] FATAL: unshare(NEWNS|NEWPID) failed\n";
                     _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_msg.ptr), err_msg.len);
