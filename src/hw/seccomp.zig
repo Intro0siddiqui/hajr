@@ -448,8 +448,9 @@ const network_process_filter = buildFilter(&[_]u32{
     // === Networking (additional server/binding syscalls) ===
     SYS_BIND,                   SYS_LISTEN,                 SYS_ACCEPT,                  SYS_ACCEPT4,
 
-    // === Hajr IPC (descriptor hygiene) ===
+    // === Hajr IPC (descriptor hygiene + z-net io_uring runtime) ===
     SYS_DUP3,                   SYS_CLOSE_RANGE,
+    SYS_IO_URING_SETUP,         SYS_IO_URING_ENTER,         SYS_IO_URING_REGISTER,
 });
 
 /// GPUProcess: minimal — memory + IPC only (closest to original jit_allowed)
@@ -539,8 +540,9 @@ const network_process_debug_filter = buildFilterWithAction(&[_]u32{
     // === Networking (additional server/binding syscalls) ===
     SYS_BIND,                   SYS_LISTEN,                 SYS_ACCEPT,                  SYS_ACCEPT4,
 
-    // === Hajr IPC (descriptor hygiene) ===
+    // === Hajr IPC (descriptor hygiene + z-net io_uring runtime) ===
     SYS_DUP3,                   SYS_CLOSE_RANGE,
+    SYS_IO_URING_SETUP,         SYS_IO_URING_ENTER,         SYS_IO_URING_REGISTER,
 }, SECCOMP_RET_LOG);
 
 const gpu_process_debug_filter = buildFilterWithAction(&[_]u32{
@@ -936,12 +938,12 @@ test "seccomp web and network filters — contain extended I/O syscalls" {
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_SENDMMSG));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_RECVMMSG));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_UNAME));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, SYS_IO_URING_SETUP));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, SYS_IO_URING_ENTER));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_filter, SYS_IO_URING_REGISTER));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_debug_filter, SYS_IO_URING_SETUP));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_debug_filter, SYS_IO_URING_ENTER));
-    try std.testing.expect(!scanBpfForSyscall(&network_process_debug_filter, SYS_IO_URING_REGISTER));
+    try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_IO_URING_SETUP));
+    try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_IO_URING_ENTER));
+    try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_IO_URING_REGISTER));
+    try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, SYS_IO_URING_SETUP));
+    try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, SYS_IO_URING_ENTER));
+    try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, SYS_IO_URING_REGISTER));
     try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, SYS_SENDMMSG));
     try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, SYS_RECVMMSG));
     try std.testing.expect(scanBpfForSyscall(&network_process_debug_filter, SYS_SETPRIORITY));
