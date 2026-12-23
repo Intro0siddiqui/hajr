@@ -125,6 +125,7 @@ const SYS_RT_SIGSUSPEND: u32 = sys("rt_sigsuspend");
 const SYS_CLOCK_NANOSLEEP: u32 = sys("clock_nanosleep");
 const SYS_EXIT_GROUP: u32 = sys("exit_group");
 const SYS_EPOLL_WAIT: u32 = sysOrFallback("epoll_wait", "epoll_pwait");
+const SYS_EPOLL_PWAIT: u32 = sys("epoll_pwait");
 const SYS_EPOLL_CTL: u32 = sys("epoll_ctl");
 const SYS_OPENAT: u32 = sys("openat");
 const SYS_MKDIRAT: u32 = sys("mkdirat");
@@ -339,7 +340,7 @@ const web_process_syscalls = [_]u32{
 
     // IPC / event loop
                 SYS_EPOLL_CREATE1,
-    SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,             SYS_PIPE,                   SYS_PIPE2,                   SYS_FCNTL,
+    SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,             SYS_EPOLL_PWAIT,            SYS_PIPE,                   SYS_PIPE2,                   SYS_FCNTL,
     SYS_IOCTL,                  SYS_EVENTFD2,               SYS_SOCKETPAIR,             SYS_POLL,                    SYS_PPOLL,
     SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,      SYS_INOTIFY_RM_WATCH,       SYS_TIMERFD_CREATE,          SYS_TIMERFD_SETTIME,
     SYS_TIMERFD_GETTIME,        SYS_SIGNALFD4,
@@ -405,7 +406,7 @@ const network_process_filter = buildFilter(&[_]u32{
     SYS_CLOSE_RANGE,
 
     // IPC / event loop
-               SYS_EPOLL_CREATE1,          SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_PIPE,
+               SYS_EPOLL_CREATE1,          SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_EPOLL_PWAIT,             SYS_PIPE,
     SYS_PIPE2,                  SYS_FCNTL,                  SYS_IOCTL,                  SYS_EVENTFD2,                SYS_SOCKETPAIR,
     SYS_POLL,                   SYS_PPOLL,                  SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,       SYS_INOTIFY_RM_WATCH,
     SYS_TIMERFD_CREATE,         SYS_TIMERFD_SETTIME,        SYS_TIMERFD_GETTIME,        SYS_SIGNALFD4,               SYS_SOCKET,
@@ -463,7 +464,7 @@ const gpu_process_filter = buildFilter(&[_]u32{
     SYS_PWRITE64,  SYS_LSEEK,        SYS_IOCTL,
 
     // IPC / event loop (+ SCM_RIGHTS FD passing for OOL memfd spillover)
-           SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,
+           SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,   SYS_EPOLL_PWAIT,
     SYS_PIPE2,     SYS_FCNTL,        SYS_POLL,         SYS_PPOLL,                   SYS_EVENTFD2,          SYS_SOCKETPAIR,
     SYS_SENDMSG,   SYS_RECVMSG,
 
@@ -518,7 +519,7 @@ const network_process_debug_filter = buildFilterWithAction(&[_]u32{
     SYS_RMDIR,                  SYS_RENAME,                 SYS_RENAMEAT,               SYS_RENAMEAT2,               SYS_MKDIR,
     SYS_MKDIRAT,                SYS_CHMOD,                  SYS_FCHMOD,                 SYS_FCHMODAT,                SYS_FCHOWN,
     SYS_FCHOWNAT,               SYS_LINK,                   SYS_LINKAT,                 SYS_GETXATTR,               SYS_LGETXATTR,              SYS_FGETXATTR,              SYS_UTIMENSAT,              SYS_FLOCK,                  SYS_FACCESSAT,               SYS_FACCESSAT2,
-    SYS_CLOSE_RANGE,            SYS_EPOLL_CREATE1,          SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_PIPE,
+    SYS_CLOSE_RANGE,            SYS_EPOLL_CREATE1,          SYS_EPOLL_CTL,              SYS_EPOLL_WAIT,              SYS_EPOLL_PWAIT,             SYS_PIPE,
     SYS_PIPE2,                  SYS_FCNTL,                  SYS_IOCTL,                  SYS_EVENTFD2,                SYS_SOCKETPAIR,
     SYS_POLL,                   SYS_PPOLL,                  SYS_INOTIFY_INIT1,          SYS_INOTIFY_ADD_WATCH,       SYS_INOTIFY_RM_WATCH,
     SYS_TIMERFD_CREATE,         SYS_TIMERFD_SETTIME,        SYS_TIMERFD_GETTIME,        SYS_SIGNALFD4,               SYS_SOCKET,
@@ -548,7 +549,7 @@ const network_process_debug_filter = buildFilterWithAction(&[_]u32{
 const gpu_process_debug_filter = buildFilterWithAction(&[_]u32{
     SYS_MMAP,      SYS_MUNMAP,       SYS_MPROTECT,     SYS_BRK,                     SYS_MADVISE,           SYS_MEMFD_CREATE,
     SYS_READ,      SYS_WRITE,        SYS_CLOSE,        SYS_OPENAT,                  SYS_FSTAT,             SYS_FTRUNCATE,
-    SYS_PWRITE64,  SYS_LSEEK,        SYS_IOCTL,        SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,
+    SYS_PWRITE64,  SYS_LSEEK,        SYS_IOCTL,        SYS_EPOLL_CREATE1,           SYS_EPOLL_CTL,         SYS_EPOLL_WAIT,  SYS_EPOLL_PWAIT,
     SYS_PIPE2,     SYS_FCNTL,        SYS_POLL,         SYS_PPOLL,                   SYS_EVENTFD2,          SYS_SOCKETPAIR,
     SYS_SENDMSG,   SYS_RECVMSG,      SYS_CLONE,        SYS_CLONE3,                  SYS_SET_TID_ADDRESS,   SYS_FUTEX,
     SYS_GETTID,    SYS_RT_SIGRETURN, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,          SYS_SIGALTSTACK,       SYS_CLOCK_GETTIME,
@@ -723,6 +724,7 @@ test "seccomp network filter — contains core Hajr syscalls" {
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_CREATE1));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_CTL));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_WAIT));
+    try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_PWAIT));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_PIPE2));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EVENTFD2));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_SOCKETPAIR));
@@ -900,6 +902,7 @@ test "seccomp network filter — MUST contain all core syscalls" {
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_CREATE1));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_CTL));
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_WAIT));
+    try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_EPOLL_PWAIT));
 
     // MPK
     try std.testing.expect(scanBpfForSyscall(&network_process_filter, SYS_PKEY_ALLOC));
