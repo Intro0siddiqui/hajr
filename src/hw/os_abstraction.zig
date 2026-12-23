@@ -985,11 +985,13 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
             const rules = rule_set.populate(process_type, verified_webprocess_cache_dir, verified_webprocess_cache_fd);
 
             // Apply Landlock first so its ruleset creation and restrictions occur before Seccomp BPF filters engage.
-            // A kernel without Landlock support must not abort sealing: fall through to Seccomp.
+            // A kernel without Landlock support must not abort sealing: log and fall through to Seccomp.
             landlock.denyWithExceptions(rules) catch |err| switch (err) {
-                error.LandlockNotSupported, error.KernelTooOld => {},
+                error.LandlockNotSupported, error.KernelTooOld => {
+                    std.debug.print("[HAJR-OS] WARNING: landlock unavailable ({s}) for process_type={s}, continuing with seccomp\n", .{ @errorName(err), @tagName(process_type) });
+                },
                 else => {
-                    std.debug.print("[HAJR-OS] ERROR: landlock.denyWithExceptions failed: {}\n", .{err});
+                    std.debug.print("[HAJR-OS] ERROR: landlock.denyWithExceptions failed for process_type={s}: {s}\n", .{ @tagName(process_type), @errorName(err) });
                     return err;
                 },
             };
@@ -1010,7 +1012,10 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
                 .network => .network_process,
                 .gpu => .gpu_process,
             };
-            try seccomp.install(filter_kind);
+            seccomp.install(filter_kind) catch |err| {
+                std.debug.print("[HAJR-OS] ERROR: seccomp.install failed for process_type={s}: {s}\n", .{ @tagName(process_type), @errorName(err) });
+                return err;
+            };
         },
         .macos => {
             const seatbelt = @import("seatbelt.zig");
@@ -1019,7 +1024,10 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
                 .network => .network_process,
                 .gpu => .gpu_process,
             };
-            try seatbelt.apply(profile);
+            seatbelt.apply(profile) catch |err| {
+                std.debug.print("[HAJR-OS] ERROR: seatbelt.apply failed for process_type={s}: {s}\n", .{ @tagName(process_type), @errorName(err) });
+                return err;
+            };
         },
         .windows => {
             const mitigations = @import("windows/mitigations.zig");
@@ -1028,8 +1036,14 @@ pub fn sealProcess(process_type: ProcessType, debug: bool) LockdownError!void {
                 .network => .network_process,
                 .gpu => .gpu_process,
             };
-            try mitigations.apply(profile.flags());
-            try mitigations.applyLowIntegrity();
+            mitigations.apply(profile.flags()) catch |err| {
+                std.debug.print("[HAJR-OS] ERROR: mitigations.apply failed for process_type={s}: {s}\n", .{ @tagName(process_type), @errorName(err) });
+                return err;
+            };
+            mitigations.applyLowIntegrity() catch |err| {
+                std.debug.print("[HAJR-OS] ERROR: mitigations.applyLowIntegrity failed for process_type={s}: {s}\n", .{ @tagName(process_type), @errorName(err) });
+                return err;
+            };
         },
         else => return error.UnsupportedPlatform,
     }

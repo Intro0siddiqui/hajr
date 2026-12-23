@@ -124,9 +124,41 @@ pub const ProcessMitigationProfile = enum {
     }
 };
 
+const STD_ERROR_HANDLE: windows.DWORD = @bitCast(@as(i32, -12));
+
+extern "kernel32" fn GetLastError() callconv(.winapi) windows.DWORD;
+extern "kernel32" fn GetStdHandle(nStdHandle: windows.DWORD) callconv(.winapi) windows.HANDLE;
+extern "kernel32" fn WriteFile(
+    hFile: windows.HANDLE,
+    lpBuffer: [*]const u8,
+    nNumberOfBytesToWrite: windows.DWORD,
+    lpNumberOfBytesWritten: ?*windows.DWORD,
+    lpOverlapped: ?*anyopaque,
+) callconv(.winapi) windows.BOOL;
+
+fn writeStderr(msg: []const u8) void {
+    const handle = GetStdHandle(STD_ERROR_HANDLE);
+    if (handle == windows.INVALID_HANDLE_VALUE) return;
+    var written: windows.DWORD = 0;
+    _ = WriteFile(handle, msg.ptr, @intCast(msg.len), &written, null);
+}
+
+fn logWin32Error(context: []const u8, policy_id: ?u32) void {
+    const win_err = GetLastError();
+    var msg_buf: [192]u8 = undefined;
+    const msg = if (policy_id) |pid|
+        std.fmt.bufPrint(&msg_buf, "hajr: [MITIGATIONS] {s} failed (policy_id={d}, win32_err={d})\n", .{ context, pid, win_err }) catch "hajr: [MITIGATIONS] policy failed\n"
+    else
+        std.fmt.bufPrint(&msg_buf, "hajr: [MITIGATIONS] {s} failed (win32_err={d})\n", .{ context, win_err }) catch "hajr: [MITIGATIONS] call failed\n";
+    writeStderr(msg);
+}
+
 fn applyPolicy(policy_type: ProcessMitigationPolicy, buffer: *const anyopaque, size: windows.SIZE_T) !void {
     const ok = SetProcessMitigationPolicy(policy_type, buffer, size);
-    if (ok == .FALSE) return error.MitigationPolicyFailed;
+    if (ok == .FALSE) {
+        logWin32Error("SetProcessMitigationPolicy", policy_type);
+        return error.MitigationPolicyFailed;
+    }
 }
 
 pub fn apply(flags: MitigationFlags) !void {
@@ -240,8 +272,10 @@ pub fn applyLowIntegrity() !void {
     const SE_GROUP_INTEGRITY: windows.DWORD = 0x00000020;
 
     var token: windows.HANDLE = undefined;
-    if (OpenProcessToken(windows.current_process, TOKEN_QUERY | TOKEN_WRITE, &token) == .FALSE)
+    if (OpenProcessToken(windows.current_process, TOKEN_QUERY | TOKEN_WRITE, &token) == .FALSE) {
+        logWin32Error("OpenProcessToken", null);
         return error.TokenOpenFailed;
+    }
     defer windows.CloseHandle(token);
 
     const mandatory_label_auth = SID_IDENTIFIER_AUTHORITY{
@@ -261,6 +295,7 @@ pub fn applyLowIntegrity() !void {
         0,
         &low_sid,
     ) == .FALSE) {
+        logWin32Error("AllocateAndInitializeSid", null);
         return error.MitigationPolicyFailed;
     }
     defer _ = FreeSid(low_sid);
@@ -272,12 +307,25 @@ pub fn applyLowIntegrity() !void {
         },
     };
 
-    if (SetTokenInformation(token, TokenIntegrityLevel, &tml, @sizeOf(@TypeOf(tml))) == .FALSE)
+    if (SetTokenInformation(token, TokenIntegrityLevel, &tml, @sizeOf(@TypeOf(tml))) == .FALSE) {
+        logWin32Error("SetTokenInformation(TokenIntegrityLevel)", null);
         return error.MitigationPolicyFailed;
+    }
 }
 
 test "mitigation flags have defaults" {
     const flags = MitigationFlags{};
     try std.testing.expect(flags.dep);
     try std.testing.expect(flags.no_win32k);
+}
+
+test "process mitigation profiles differentiate gpu from web and network" {
+    const web = ProcessMitigationProfile.web_process.flags();
+    const net = ProcessMitigationProfile.network_process.flags();
+    const gpu = ProcessMitigationProfile.gpu_process.flags();
+
+    try std.testing.expect(web.no_win32k);
+    try std.testing.expect(net.no_win32k);
+    try std.testing.expect(!gpu.no_win32k);
+    try std.testing.expect(gpu.dep and gpu.aslr and gpu.strict_handles);
 }

@@ -53,6 +53,22 @@ pub fn applyCustom(profile_contents: []const u8) !void {
     try applyCustomWithParameters(profile_contents, &default_params);
 }
 
+fn writeStderr(msg: []const u8) void {
+    _ = std.posix.system.write(2, msg.ptr, msg.len);
+}
+
+fn logSeatbeltError(step: []const u8, rc: c_int, error_buf: ?*u8) void {
+    var header_buf: [128]u8 = undefined;
+    const header = std.fmt.bufPrint(&header_buf, "hajr: [SEATBELT] {s} failed (rc={d})", .{ step, rc }) catch "hajr: [SEATBELT] failed";
+    writeStderr(header);
+    if (error_buf) |err_ptr| {
+        const err_msg = std.mem.span(@as([*:0]const u8, @ptrCast(err_ptr)));
+        writeStderr(": ");
+        writeStderr(err_msg);
+    }
+    writeStderr("\n");
+}
+
 pub fn applyCustomWithParameters(profile_contents: []const u8, parameters: []const ?[*:0]const u8) !void {
     if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
 
@@ -65,6 +81,7 @@ pub fn applyCustomWithParameters(profile_contents: []const u8, parameters: []con
     if (parameters.len > 0 and parameters[0] != null) {
         result = sandbox_init_with_parameters(@ptrCast(null_terminated), 3, parameters.ptr, &error_buf);
         if (result != 0 and error_buf != null) {
+            logSeatbeltError("sandbox_init_with_parameters(flags=3)", result, error_buf);
             sandbox_free_error(error_buf.?);
             error_buf = null;
             result = sandbox_init_with_parameters(@ptrCast(null_terminated), 0, parameters.ptr, &error_buf);
@@ -72,6 +89,7 @@ pub fn applyCustomWithParameters(profile_contents: []const u8, parameters: []con
     } else {
         result = sandbox_init(@ptrCast(null_terminated), 3, &error_buf);
         if (result != 0 and error_buf != null) {
+            logSeatbeltError("sandbox_init(flags=3)", result, error_buf);
             sandbox_free_error(error_buf.?);
             error_buf = null;
             result = sandbox_init(@ptrCast(null_terminated), 0, &error_buf);
@@ -79,8 +97,9 @@ pub fn applyCustomWithParameters(profile_contents: []const u8, parameters: []con
     }
 
     if (result != 0) {
-        if (error_buf) |buf| {
-            sandbox_free_error(buf);
+        logSeatbeltError("sandbox_init", result, error_buf);
+        if (error_buf) |err_ptr| {
+            sandbox_free_error(err_ptr);
         }
         return error.SandboxInitFailed;
     }

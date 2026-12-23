@@ -17,32 +17,67 @@ pub const LockdownError = os_abstraction.LockdownError || error{
 
 var locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
-fn logSealError(process_type: ProcessType, err: anyerror) void {
-    const msg_prefix = "hajr: [LOCKDOWN FAILED] process_type=";
+/// Map a lockdown error to an explicit negative C FFI return code.
+pub fn sealErrorCode(err: anyerror) i32 {
+    return switch (err) {
+        error.UnsupportedPlatform => -3,
+        error.PrctlFailed => -4,
+        error.SeccompFailed => -5,
+        error.LandlockNotSupported, error.KernelTooOld => -6,
+        error.LandlockFailed, error.LandlockRuleFailed, error.PathOpenFailed => -7,
+        error.SandboxInitFailed => -8,
+        error.MitigationPolicyFailed => -9,
+        error.TokenOpenFailed => -10,
+        error.OutOfMemory => -11,
+        else => -2,
+    };
+}
+
+const win32_stderr = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn WriteFile(
+        hFile: std.os.windows.HANDLE,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: std.os.windows.DWORD,
+        lpNumberOfBytesWritten: ?*std.os.windows.DWORD,
+        lpOverlapped: ?*anyopaque,
+    ) callconv(.winapi) std.os.windows.BOOL;
+} else struct {};
+
+fn writeStderr(msg: []const u8) void {
+    // Write to stderr without heap allocation so logging works inside failing seal paths.
+    if (comptime builtin.os.tag == .linux) {
+        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
+    } else if (comptime builtin.os.tag == .macos) {
+        _ = std.posix.system.write(2, msg.ptr, msg.len);
+    } else if (comptime builtin.os.tag == .windows) {
+        const handle = hw.windows.GetStdHandle(hw.windows.STD_ERROR_HANDLE);
+        if (handle == std.os.windows.INVALID_HANDLE_VALUE) return;
+        var written: std.os.windows.DWORD = 0;
+        _ = win32_stderr.WriteFile(handle, msg.ptr, @intCast(msg.len), &written, null);
+    }
+}
+
+fn logSealError(process_type: ProcessType, err: anyerror, return_code: i32) void {
     const type_name = switch (process_type) {
         .web => "web",
         .network => "network",
         .gpu => "gpu",
     };
     const err_name = @errorName(err);
+    var rc_buf: [24]u8 = undefined;
+    const rc_str = std.fmt.bufPrint(&rc_buf, " rc={d}\n", .{return_code}) catch " rc=?\n";
 
-    // Write to stderr (fd 2) via raw syscall — no allocation, no allocator needed
-    if (comptime builtin.os.tag == .linux) {
-        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg_prefix.ptr), msg_prefix.len);
-        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(type_name.ptr), type_name.len);
-        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(" error="), 7);
-        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(err_name.ptr), err_name.len);
-        _ = std.os.linux.syscall3(.write, 2, @intFromPtr("\n"), 1);
-    } else if (comptime builtin.os.tag == .macos) {
-        _ = std.posix.system.write(2, msg_prefix.ptr, msg_prefix.len);
-        _ = std.posix.system.write(2, type_name.ptr, type_name.len);
-        _ = std.posix.system.write(2, " error=", 7);
-        _ = std.posix.system.write(2, err_name.ptr, err_name.len);
-        _ = std.posix.system.write(2, "\n", 1);
-    } else if (comptime builtin.os.tag == .windows) {
-        // Windows: use stderr handle
-        // Best-effort — if this fails, we silently continue
-    }
+    writeStderr("hajr: [LOCKDOWN FAILED] process_type=");
+    writeStderr(type_name);
+    writeStderr(" error=");
+    writeStderr(err_name);
+    writeStderr(rc_str);
+}
+
+fn logInvalidProcessType(process_type: u32, return_code: i32) void {
+    var msg_buf: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "hajr: [LOCKDOWN FAILED] invalid process_type={d} rc={d}\n", .{ process_type, return_code }) catch "hajr: [LOCKDOWN FAILED] invalid process_type\n";
+    writeStderr(msg);
 }
 
 pub fn seal(process_type: ProcessType) LockdownError!void {
@@ -50,7 +85,7 @@ pub fn seal(process_type: ProcessType) LockdownError!void {
 
     hw.os.sealProcess(process_type, false) catch |err| {
         locked.store(false, .release);
-        logSealError(process_type, err);
+        logSealError(process_type, err, sealErrorCode(err));
         return err;
     };
 }
@@ -60,47 +95,44 @@ pub fn sealDebug(process_type: ProcessType) LockdownError!void {
 
     hw.os.sealProcess(process_type, true) catch |err| {
         locked.store(false, .release);
-        logSealError(process_type, err);
+        logSealError(process_type, err, sealErrorCode(err));
         return err;
     };
 }
 
 export fn hajr_seal_process(process_type: u32) callconv(.c) i32 {
     if (comptime builtin.mode == .debug) {
-        if (std.c.getenv("HAJR_SEAL_DISABLE") != null) return 0;
+        if (std.c.getenv("HAJR_SEAL_DISABLE") != null) {
+            writeStderr("hajr: [LOCKDOWN WARNING] HAJR_SEAL_DISABLE set in debug build, skipping seal\n");
+            return 0;
+        }
     }
     const pt: ProcessType = std.enums.fromInt(ProcessType, process_type) orelse {
-        std.log.err("hajr: invalid process_type {d}, refusing to seal", .{process_type});
+        logInvalidProcessType(process_type, -1);
         return -1;
     };
     if (std.c.getenv("HAJR_SEAL_DEBUG") != null) {
         sealDebug(pt) catch |err| {
-            logSealError(pt, err);
-            return -2;
+            return sealErrorCode(err);
         };
         return 0;
     }
     seal(pt) catch |err| {
-        logSealError(pt, err);
-        return -2;
+        return sealErrorCode(err);
     };
     return 0;
 }
 
 export fn hajr_seal_process_debug(process_type: u32) callconv(.c) void {
     const pt: ProcessType = std.enums.fromInt(ProcessType, process_type) orelse {
-        std.log.err("hajr: invalid process_type {d}, refusing to seal", .{process_type});
+        logInvalidProcessType(process_type, -1);
         return;
     };
-    sealDebug(pt) catch |err| {
-        logSealError(pt, err);
-    };
+    sealDebug(pt) catch {};
 }
 
 export fn hajr_seal_process_legacy() callconv(.c) void {
-    seal(.web) catch |err| {
-        logSealError(.web, err);
-    };
+    seal(.web) catch {};
 }
 
 pub fn isSealed() bool {
@@ -118,6 +150,35 @@ test "process type from int" {
     try std.testing.expectEqual(ProcessType.network, ProcessType.fromInt(1).?);
     try std.testing.expectEqual(ProcessType.gpu, ProcessType.fromInt(2).?);
     try std.testing.expectEqual(@as(?ProcessType, null), ProcessType.fromInt(99));
+}
+
+test "hajr_seal_process rejects invalid process_type with -1" {
+    try std.testing.expectEqual(@as(i32, -1), hajr_seal_process(99));
+    try std.testing.expectEqual(@as(i32, -1), hajr_seal_process(std.math.maxInt(u32)));
+    try std.testing.expect(!isSealed());
+}
+
+test "sealErrorCode returns explicit negative codes for all LockdownError variants" {
+    const expected = [_]struct { err: LockdownError, code: i32 }{
+        .{ .err = error.UnsupportedPlatform, .code = -3 },
+        .{ .err = error.PrctlFailed, .code = -4 },
+        .{ .err = error.SeccompFailed, .code = -5 },
+        .{ .err = error.LandlockNotSupported, .code = -6 },
+        .{ .err = error.KernelTooOld, .code = -6 },
+        .{ .err = error.LandlockFailed, .code = -7 },
+        .{ .err = error.LandlockRuleFailed, .code = -7 },
+        .{ .err = error.PathOpenFailed, .code = -7 },
+        .{ .err = error.SandboxInitFailed, .code = -8 },
+        .{ .err = error.MitigationPolicyFailed, .code = -9 },
+        .{ .err = error.TokenOpenFailed, .code = -10 },
+        .{ .err = error.OutOfMemory, .code = -11 },
+        .{ .err = error.AlreadyLocked, .code = -2 },
+    };
+    for (expected) |item| {
+        const rc = sealErrorCode(item.err);
+        try std.testing.expect(rc < 0);
+        try std.testing.expectEqual(item.code, rc);
+    }
 }
 
 test "android seal is unsupported and never marks the process sealed" {
