@@ -432,8 +432,11 @@ const web_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("lan
     // GPU device access & Mesa/DRM/Vulkan device nodes
     .{ .path = "/dev/dri", .read = true, .write = true },
     .{ .path = "/etc/vulkan", .read = true },
+    .{ .path = "/sys/class", .read = true },
+    .{ .path = "/sys/bus", .read = true },
     .{ .path = "/sys/dev/char", .read = true },
     .{ .path = "/sys/devices", .read = true },
+    .{ .path = "/run/udev/data", .read = true },
     // Profile + caches
     .{ .path = "/tmp/zawra-profile", .read = true, .write = true },
     .{ .path = "/tmp", .read = true, .write = true },
