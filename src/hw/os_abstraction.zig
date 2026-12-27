@@ -416,11 +416,11 @@ pub const LockdownError = error{
 const web_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
     // Shared libraries & dlopen (Mesa, injected bundle, codecs)
     .{ .path = "/usr/lib", .read = true },
-    .{ .path = "/usr/lib64", .read = true },
+    .{ .path = "/usr/lib64", .read = true, .optional = true },
     .{ .path = "/lib", .read = true },
     // Fonts and desktop assets
     .{ .path = "/usr/share", .read = true },
-    .{ .path = "/usr/local/share", .read = true },
+    .{ .path = "/usr/local/share", .read = true, .optional = true },
     .{ .path = "/etc/fonts", .read = true },
     // DNS resolution
     .{ .path = "/etc/resolv.conf", .read = true },
@@ -431,20 +431,20 @@ const web_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("lan
     .{ .path = "/dev/shm", .read = true, .write = true },
     // GPU device access & Mesa/DRM/Vulkan device nodes
     .{ .path = "/dev/dri", .read = true, .write = true },
-    .{ .path = "/etc/vulkan", .read = true },
+    .{ .path = "/etc/vulkan", .read = true, .optional = true },
     .{ .path = "/sys/class", .read = true },
     .{ .path = "/sys/bus", .read = true },
     .{ .path = "/sys/dev/char", .read = true },
     .{ .path = "/sys/devices", .read = true },
-    .{ .path = "/run/udev/data", .read = true },
+    .{ .path = "/run/udev/data", .read = true, .optional = true },
     // Profile + caches
-    .{ .path = "/tmp/zawra-profile", .read = true, .write = true },
+    .{ .path = "/tmp/zawra-profile", .read = true, .write = true, .optional = true },
     .{ .path = "/tmp", .read = true, .write = true },
 } else undefined;
 
 const network_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
     // Profile + caches
-    .{ .path = "/tmp/zawra-profile", .read = true, .write = true },
+    .{ .path = "/tmp/zawra-profile", .read = true, .write = true, .optional = true },
     .{ .path = "/tmp", .read = true, .write = true },
     // Standard devices
     .{ .path = "/dev/null", .read = true, .write = true },
@@ -458,7 +458,7 @@ const network_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import(
     // TLS certificates
     .{ .path = "/etc/ssl", .read = true },
     .{ .path = "/etc/ssl/certs", .read = true },
-    .{ .path = "/etc/pki", .read = true },
+    .{ .path = "/etc/pki", .read = true, .optional = true },
 } else undefined;
 
 const gpu_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("landlock.zig").PathRule{
@@ -467,9 +467,9 @@ const gpu_static_landlock_rules = if (builtin.os.tag == .linux) &[_]@import("lan
     .{ .path = "/dev/shm", .read = true, .write = true },
     .{ .path = "/dev/null", .read = true, .write = true },
     .{ .path = "/usr/share", .read = true },
-    .{ .path = "/etc/vulkan", .read = true },
+    .{ .path = "/etc/vulkan", .read = true, .optional = true },
     // Profile
-    .{ .path = "/tmp/zawra-profile", .read = true, .write = true },
+    .{ .path = "/tmp/zawra-profile", .read = true, .write = true, .optional = true },
     .{ .path = "/tmp", .read = true, .write = true },
 } else undefined;
 
@@ -772,7 +772,7 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
         }
     }
 
-    fn appendJoined(self: *@This(), base: []const u8, suffix: []const u8, read: bool, write: bool) void {
+    fn appendJoinedOptional(self: *@This(), base: []const u8, suffix: []const u8, read: bool, write: bool, optional: bool) void {
         if (self.rule_count >= max_rules) return;
         const trimmed = std.mem.trimEnd(u8, base, "/");
         const needed = trimmed.len + 1 + suffix.len + 1;
@@ -789,8 +789,13 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
             .path = @ptrCast(&self.path_buf[start]),
             .read = read,
             .write = write,
+            .optional = optional,
         };
         self.rule_count += 1;
+    }
+
+    fn appendJoined(self: *@This(), base: []const u8, suffix: []const u8, read: bool, write: bool) void {
+        self.appendJoinedOptional(base, suffix, read, write, false);
     }
 
     fn appendAbsoluteWithFd(self: *@This(), path: []const u8, read: bool, write: bool, no_follow: bool, fd: ?i32) void {
@@ -866,17 +871,17 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
                     }
                 }
                 // Audio (PipeWire / PulseAudio Unix domain sockets) & XDG Document Portal
-                self.appendJoined(runtime_dir, "pipewire-0", true, true);
-                self.appendJoined(runtime_dir, "pulse", true, true);
-                self.appendJoined(runtime_dir, "doc", true, false);
+                self.appendJoinedOptional(runtime_dir, "pipewire-0", true, true, true);
+                self.appendJoinedOptional(runtime_dir, "pulse", true, true, true);
+                self.appendJoinedOptional(runtime_dir, "doc", true, false, true);
                 if (home) |h| {
                     if (h.len > 0) {
                         // User media/downloads (read-only for file picker) & profile
-                        self.appendJoined(h, "Pictures", true, false);
-                        self.appendJoined(h, "Downloads", true, false);
-                        self.appendJoined(h, "Desktop", true, false);
-                        self.appendJoined(h, "Documents", true, false);
-                        self.appendJoined(h, ".zawra", true, true);
+                        self.appendJoinedOptional(h, "Pictures", true, false, true);
+                        self.appendJoinedOptional(h, "Downloads", true, false, true);
+                        self.appendJoinedOptional(h, "Desktop", true, false, true);
+                        self.appendJoinedOptional(h, "Documents", true, false, true);
+                        self.appendJoinedOptional(h, ".zawra", true, true, true);
                     }
                 }
                 // Renderer-private cache (Fontconfig/Mesa): RW here only.
@@ -892,15 +897,15 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
             .network => {
                 self.appendStatic(network_static_landlock_rules);
                 // XDG Document Portal (read-only for file upload bodies)
-                self.appendJoined(runtime_dir, "doc", true, false);
+                self.appendJoinedOptional(runtime_dir, "doc", true, false, true);
                 if (home) |h| {
                     if (h.len > 0) {
                         // User media/downloads (read-only for file upload bodies) & profile
-                        self.appendJoined(h, "Pictures", true, false);
-                        self.appendJoined(h, "Downloads", true, false);
-                        self.appendJoined(h, "Desktop", true, false);
-                        self.appendJoined(h, "Documents", true, false);
-                        self.appendJoined(h, ".zawra", true, true);
+                        self.appendJoinedOptional(h, "Pictures", true, false, true);
+                        self.appendJoinedOptional(h, "Downloads", true, false, true);
+                        self.appendJoinedOptional(h, "Desktop", true, false, true);
+                        self.appendJoinedOptional(h, "Documents", true, false, true);
+                        self.appendJoinedOptional(h, ".zawra", true, true, true);
                     }
                 }
             },

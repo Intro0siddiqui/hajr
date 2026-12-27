@@ -135,7 +135,10 @@ pub fn spawnCompartment(
 
             // Kill this intermediate child if the UIProcess dies.
             // PR_SET_PDEATHSIG = 1, SIGKILL = 9
-            _ = std.os.linux.syscall2(.prctl, 1, 9);
+            if (std.os.linux.errno(std.os.linux.syscall2(.prctl, 1, 9)) != .SUCCESS) {
+                const msg = "[HAJR-PROC] WARNING: prctl(PR_SET_PDEATHSIG) failed in intermediate child\n";
+                _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
+            }
             if (std.os.linux.syscall0(.getppid) != parent_pid) {
                 hw.os.exitProcess(1);
             }
@@ -303,7 +306,10 @@ pub fn spawnCompartment(
             // Grandchild continues here as PID 1 in new PID namespace
 
             // Kill this supervisor if the intermediate child dies.
-            _ = std.os.linux.syscall2(.prctl, 1, 9); // PR_SET_PDEATHSIG=1, SIGKILL=9
+            if (std.os.linux.errno(std.os.linux.syscall2(.prctl, 1, 9)) != .SUCCESS) {
+                const msg = "[HAJR-SUPERVISOR] WARNING: prctl(PR_SET_PDEATHSIG) failed\n";
+                _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
+            }
 
             // Do NOT execve untrusted WebKit binary as PID 1 (prevents Linux PID 1 signal immunity).
             // Instead, PID 1 acts as a minimal Supervisor: forks PID 2, wait4, forwards exit status.
@@ -324,12 +330,16 @@ pub fn spawnCompartment(
                         .pid = @as(u32, @intCast(pid2)),
                         .status = status_child,
                     };
-                    _ = std.os.linux.syscall3(
+                    const w_rc = std.os.linux.syscall3(
                         .write,
                         @as(usize, @bitCast(@as(isize, status_pipe[1]))),
                         @intFromPtr(&packet),
                         @sizeOf(ExitPacket),
                     );
+                    if (std.os.linux.errno(w_rc) != .SUCCESS or w_rc != @sizeOf(ExitPacket)) {
+                        const w_msg = "[HAJR-SUPERVISOR] WARNING: failed to write ExitPacket to status_pipe\n";
+                        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(w_msg.ptr), w_msg.len);
+                    }
                     _ = std.os.linux.syscall1(.close, @as(usize, @bitCast(@as(isize, status_pipe[1]))));
                 }
 
@@ -353,7 +363,10 @@ pub fn spawnCompartment(
 
             // === PID 2 Child ===
             // Kill PID 2 if PID 1 supervisor dies.
-            _ = std.os.linux.syscall2(.prctl, 1, 9); // PR_SET_PDEATHSIG=1, SIGKILL=9
+            if (std.os.linux.errno(std.os.linux.syscall2(.prctl, 1, 9)) != .SUCCESS) {
+                const msg = "[HAJR-SUPERVISOR] WARNING: prctl(PR_SET_PDEATHSIG) failed\n";
+                _ = std.os.linux.syscall3(.write, 2, @intFromPtr(msg.ptr), msg.len);
+            }
             if (std.os.linux.syscall0(.getppid) != 1) {
                 hw.os.exitProcess(1);
             }

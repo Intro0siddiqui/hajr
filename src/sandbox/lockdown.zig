@@ -128,11 +128,15 @@ export fn hajr_seal_process_debug(process_type: u32) callconv(.c) void {
         logInvalidProcessType(process_type, -1);
         return;
     };
-    sealDebug(pt) catch {};
+    sealDebug(pt) catch |err| {
+        std.debug.print("[HAJR-LOCKDOWN] ERROR: hajr_seal_process_debug(type={d}) failed: {}\n", .{ process_type, err });
+    };
 }
 
 export fn hajr_seal_process_legacy() callconv(.c) void {
-    seal(.web) catch {};
+    seal(.web) catch |err| {
+        std.debug.print("[HAJR-LOCKDOWN] ERROR: hajr_seal_process_legacy() failed: {}\n", .{err});
+    };
 }
 
 pub fn isSealed() bool {

@@ -312,6 +312,7 @@ fn buildWebProcessFilter(deny_action: u32) [9 + dedupeSyscalls(&web_process_sysc
     }
 
     prog[idx_deny] = ret(deny_action);
+    // Intentional silent EPERM for non-AF_UNIX socket() so GLib/nsswitch/getaddrinfo fail cleanly instead of SIGSYS.
     prog[idx_eperm] = ret(SECCOMP_RET_ERRNO | 1);
     prog[idx_allow] = ret(SECCOMP_RET_ALLOW);
 
@@ -603,6 +604,8 @@ pub fn install(kind: FilterKind) !void {
     );
     if (std.os.linux.errno(res) == .INVAL) {
         // Fallback on kernels without SECCOMP_FILTER_FLAG_LOG (< 4.14)
+        const warn = "[HAJR-SECCOMP] WARNING: SECCOMP_FILTER_FLAG_LOG unsupported (EINVAL), retrying without audit logging\n";
+        _ = std.os.linux.syscall3(.write, 2, @intFromPtr(warn.ptr), warn.len);
         res = std.os.linux.syscall4(.seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, @intFromPtr(&fprog), 0);
     }
     if (std.os.linux.errno(res) != .SUCCESS) return error.SeccompFailed;

@@ -71,6 +71,9 @@ pub const PathRule = struct {
     /// reopening `path` (eliminating path-reopen TOCTOU). Ownership remains
     /// with the caller (not closed by `denyWithExceptions`).
     fd: ?i32 = null,
+    /// When true, ENOENT while opening this distro/user-optional path is skipped
+    /// quietly instead of emitting a WARNING. Non-ENOENT errors still warn.
+    optional: bool = false,
 };
 
 /// Query highest supported Landlock ABI version from kernel.
@@ -456,10 +459,12 @@ pub fn denyWithExceptions(rules: []const PathRule) !void {
             var open_err: std.os.linux.E = .SUCCESS;
             const maybe_fd = openPathWithErrno(rule.path, rule.no_follow, &open_err);
             if (maybe_fd == null) {
-                std.debug.print(
-                    "[HAJR-LANDLOCK] WARNING: failed to open path '{s}', errno={d} ({s})\n",
-                    .{ rule.path, @backingInt(open_err), @tagName(open_err) },
-                );
+                if (!(rule.optional and open_err == .NOENT)) {
+                    std.debug.print(
+                        "[HAJR-LANDLOCK] WARNING: failed to open path '{s}', errno={d} ({s})\n",
+                        .{ rule.path, @backingInt(open_err), @tagName(open_err) },
+                    );
+                }
                 continue;
             }
             owned_fd = maybe_fd.?;
@@ -474,10 +479,16 @@ pub fn denyWithExceptions(rules: []const PathRule) !void {
             .{ .TYPE = true, .MODE = true },
             &st,
         );
-        const is_dir = if (std.os.linux.errno(rc_stat) == .SUCCESS)
+        const stat_err = std.os.linux.errno(rc_stat);
+        const is_dir = if (stat_err == .SUCCESS)
             (st.mode & std.posix.S.IFMT) == std.posix.S.IFDIR
-        else
-            false;
+        else blk_stat: {
+            std.debug.print(
+                "[HAJR-LANDLOCK] WARNING: statx failed for '{s}' (fd={d}), errno={d} ({s}); treating as file\n",
+                .{ rule.path, path_fd, @backingInt(stat_err), @tagName(stat_err) },
+            );
+            break :blk_stat false;
+        };
 
         var access: u64 = 0;
         if (rule.write) {
@@ -552,10 +563,16 @@ pub fn allowPathAccess(path: [:0]const u8, allowed_access: u64) !void {
         .{ .TYPE = true, .MODE = true },
         &st,
     );
-    const is_dir = if (std.os.linux.errno(rc_stat) == .SUCCESS)
+    const stat_err = std.os.linux.errno(rc_stat);
+    const is_dir = if (stat_err == .SUCCESS)
         (st.mode & std.posix.S.IFMT) == std.posix.S.IFDIR
-    else
-        false;
+    else blk_stat2: {
+        std.debug.print(
+            "[HAJR-LANDLOCK] WARNING: statx failed for '{s}' (fd={d}), errno={d} ({s}); treating as file\n",
+            .{ path, path_fd, @backingInt(stat_err), @tagName(stat_err) },
+        );
+        break :blk_stat2 false;
+    };
 
     var access = allowed_access & handled_fs;
     if (!is_dir) {
