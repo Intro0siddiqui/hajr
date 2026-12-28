@@ -766,17 +766,26 @@ const LandlockRuleSet = if (builtin.os.tag == .linux) struct {
 
     fn appendStatic(self: *@This(), static_rules: []const landlock.PathRule) void {
         for (static_rules) |rule| {
-            if (self.rule_count >= max_rules) return;
+            if (self.rule_count >= max_rules) {
+                std.debug.print("[HAJR] Landlock rule table full ({d}); dropping static rule '{s}'\n", .{ max_rules, rule.path });
+                return;
+            }
             self.rules[self.rule_count] = rule;
             self.rule_count += 1;
         }
     }
 
     fn appendJoinedOptional(self: *@This(), base: []const u8, suffix: []const u8, read: bool, write: bool, optional: bool) void {
-        if (self.rule_count >= max_rules) return;
+        if (self.rule_count >= max_rules) {
+            std.debug.print("[HAJR] Landlock rule table full ({d}); dropping rule '{s}/{s}'\n", .{ max_rules, base, suffix });
+            return;
+        }
         const trimmed = std.mem.trimEnd(u8, base, "/");
         const needed = trimmed.len + 1 + suffix.len + 1;
-        if (needed > self.path_buf.len - self.path_len) return;
+        if (needed > self.path_buf.len - self.path_len) {
+            std.debug.print("[HAJR] Landlock path buffer full ({d} bytes); dropping rule '{s}/{s}'\n", .{ self.path_buf.len, base, suffix });
+            return;
+        }
 
         const start = self.path_len;
         @memcpy(self.path_buf[start .. start + trimmed.len], trimmed);
