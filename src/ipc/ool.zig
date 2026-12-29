@@ -868,7 +868,6 @@ pub fn recv(
             },
             error.FdChannelRequired => return error.FdChannelRequired,
             error.FdRecvFailed => return error.FdRecvFailed,
-            else => return error.FdRecvFailed,
         };
         // Once recvFd has popped the FD datagram from fd_sock, advance read_index
         // past the 16-byte OolFrameHeader before any subsequent validation error
