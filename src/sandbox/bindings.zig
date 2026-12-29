@@ -552,8 +552,14 @@ export fn hajr_ring_signal(c_ring: ?*C_HardenedRingBuffer) callconv(.c) i32 {
             return 1;
         } else if (comptime builtin.os.tag == .macos) {
             const val: u8 = 1;
-            const rc = std.posix.system.write(ring.signal_fd, @ptrCast(&val), 1);
-            return if (rc >= 0) 1 else -1;
+            while (true) {
+                const rc = std.posix.system.write(ring.signal_fd, @ptrCast(&val), 1);
+                if (rc >= 0) return 1;
+                const err = std.posix.errno(rc);
+                if (err == .INTR) continue;
+                if (err == .AGAIN) return 1; // pipe already has unread wakeup bytes
+                return -1;
+            }
         } else if (comptime builtin.os.tag == .windows) {
             const handle = windowsHandleFromSignalFd(ring.signal_fd);
             return if (win32.SetEvent(handle) != 0) 1 else -1;
@@ -590,9 +596,26 @@ export fn hajr_ring_wait(c_ring: ?*C_HardenedRingBuffer) callconv(.c) i32 {
                 return 1;
             }
         } else if (comptime builtin.os.tag == .macos) {
-            var val: u8 = 0;
-            const rc = std.posix.system.read(ring.signal_fd, @ptrCast(&val), 1);
-            return if (rc >= 0) 1 else -1;
+            var pfd = [1]std.posix.pollfd{.{
+                .fd = ring.signal_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            while (true) {
+                const prc = std.posix.system.poll(&pfd, 1, -1);
+                const perr = std.posix.errno(prc);
+                if (perr == .INTR) continue;
+                if (perr != .SUCCESS) return -1;
+                if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+                    return -1;
+                }
+                var val: u8 = 0;
+                const rrc = std.posix.system.read(ring.signal_fd, @ptrCast(&val), 1);
+                const rerr = std.posix.errno(rrc);
+                if (rerr == .AGAIN or rerr == .INTR) continue;
+                if (rrc <= 0) return -1;
+                return 1;
+            }
         } else if (comptime builtin.os.tag == .windows) {
             const handle = windowsHandleFromSignalFd(ring.signal_fd);
             const wait_res = WaitForSingleObject(handle, INFINITE);
@@ -1037,6 +1060,53 @@ export fn Zawra_File_StatFD(handle: hw.os.OsHandle, info: *hw.os.FileInfo) callc
             .atime = stat_buf.atime,
             .ctime = stat_buf.ctime,
             .is_dir = (stat_buf.mode & 0o170000) == 0o040000,
+        };
+        return 0;
+    } else if (comptime builtin.os.tag == .macos) {
+        const st = std.posix.fstat(@intCast(handle)) catch return -1;
+        info.* = .{
+            .size = @as(u64, @intCast(@max(0, st.size))),
+            .mtime = st.mtimespec.sec,
+            .atime = st.atimespec.sec,
+            .ctime = st.ctimespec.sec,
+            .is_dir = (st.mode & 0o170000) == 0o040000,
+        };
+        return 0;
+    } else if (comptime builtin.os.tag == .windows) {
+        const BY_HANDLE_FILE_INFORMATION = extern struct {
+            dwFileAttributes: u32,
+            ftCreationTime: extern struct { low: u32, high: u32 },
+            ftLastAccessTime: extern struct { low: u32, high: u32 },
+            ftLastWriteTime: extern struct { low: u32, high: u32 },
+            dwVolumeSerialNumber: u32,
+            nFileSizeHigh: u32,
+            nFileSizeLow: u32,
+            nNumberOfLinks: u32,
+            nFileIndexHigh: u32,
+            nFileIndexLow: u32,
+        };
+        const k32 = struct {
+            extern "kernel32" fn GetFileInformationByHandle(
+                hFile: *anyopaque,
+                lpFileInformation: *BY_HANDLE_FILE_INFORMATION,
+            ) callconv(.winapi) c_int;
+        };
+        const filetimeToUnix = struct {
+            fn convert(low: u32, high: u32) i64 {
+                const ticks: u64 = (@as(u64, high) << 32) | @as(u64, low);
+                const epoch_diff: u64 = 116_444_736_000_000_000;
+                if (ticks < epoch_diff) return 0;
+                return @intCast((ticks - epoch_diff) / 10_000_000);
+            }
+        }.convert;
+        var fi: BY_HANDLE_FILE_INFORMATION = undefined;
+        if (k32.GetFileInformationByHandle(@ptrCast(handle), &fi) == 0) return -1;
+        info.* = .{
+            .size = (@as(u64, fi.nFileSizeHigh) << 32) | @as(u64, fi.nFileSizeLow),
+            .mtime = filetimeToUnix(fi.ftLastWriteTime.low, fi.ftLastWriteTime.high),
+            .atime = filetimeToUnix(fi.ftLastAccessTime.low, fi.ftLastAccessTime.high),
+            .ctime = filetimeToUnix(fi.ftCreationTime.low, fi.ftCreationTime.high),
+            .is_dir = (fi.dwFileAttributes & 0x10) != 0,
         };
         return 0;
     } else {

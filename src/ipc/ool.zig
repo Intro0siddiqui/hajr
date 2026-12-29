@@ -176,6 +176,145 @@ fn isPowerOfTwo(n: usize) bool {
 // Linux memfd + SCM_RIGHTS Primitives
 // ============================================================================
 
+const darwin_ool = if (builtin.os.tag == .macos) struct {
+    const c = std.c;
+    var shm_counter = std.atomic.Value(u32).init(1);
+
+    extern "c" fn shm_open(name: [*:0]const u8, oflag: c_int, mode: c_uint) callconv(.c) c_int;
+    extern "c" fn shm_unlink(name: [*:0]const u8) callconv(.c) c_int;
+    extern "c" fn ftruncate(fd: c_int, length: i64) callconv(.c) c_int;
+    extern "c" fn pwrite(fd: c_int, buf: [*]const u8, count: usize, offset: i64) callconv(.c) isize;
+    extern "c" fn sendmsg(sockfd: c_int, msg: *const std.posix.msghdr_const, flags: c_int) callconv(.c) isize;
+    extern "c" fn recvmsg(sockfd: c_int, msg: *std.posix.msghdr, flags: c_int) callconv(.c) isize;
+
+    const O_RDWR: c_int = 0x0002;
+    const O_CREAT: c_int = 0x0200;
+    const O_EXCL: c_int = 0x0800;
+    const SOL_SOCKET: c_int = 0xffff;
+    const SCM_RIGHTS: c_int = 0x01;
+
+    const Cmsghdr = extern struct {
+        cmsg_len: u32,
+        cmsg_level: c_int,
+        cmsg_type: c_int,
+    };
+
+    fn cmsgAlign(len: usize) usize {
+        const align_mask: usize = @sizeOf(u32) - 1;
+        return (len + align_mask) & ~align_mask;
+    }
+
+    const CMSG_HDR_ALIGNED: usize = cmsgAlign(@sizeOf(Cmsghdr));
+    const CMSG_LEN_FD: usize = CMSG_HDR_ALIGNED + @sizeOf(i32);
+    const CMSG_SPACE_FD: usize = CMSG_HDR_ALIGNED + cmsgAlign(@sizeOf(i32));
+
+    pub const CreatedShm = struct {
+        fd: i32,
+        sealed: bool,
+    };
+
+    pub fn createShm(payload: []const u8) OolError!CreatedShm {
+        const pid = std.posix.system.getpid();
+        const seq = shm_counter.fetchAdd(1, .monotonic);
+        var name_buf: [64:0]u8 = undefined;
+        const name = std.fmt.bufPrintZ(&name_buf, "/hajr-ool-{d}-{d}", .{ pid, seq }) catch return error.MemfdCreateFailed;
+        const fd = shm_open(name.ptr, O_RDWR | O_CREAT | O_EXCL, 0o600);
+        if (fd < 0) return error.MemfdCreateFailed;
+        _ = shm_unlink(name.ptr);
+        errdefer _ = std.posix.system.close(fd);
+
+        if (ftruncate(fd, @intCast(payload.len)) != 0) return error.MemfdTruncateFailed;
+
+        var offset: usize = 0;
+        while (offset < payload.len) {
+            const rc = pwrite(fd, payload[offset..].ptr, payload.len - offset, @intCast(offset));
+            if (rc > 0) {
+                offset += @intCast(rc);
+                continue;
+            }
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            return error.MemfdWriteFailed;
+        }
+        return .{ .fd = fd, .sealed = false };
+    }
+
+    pub fn sendFd(fd_sock: i32, fd: i32) OolError!void {
+        var dummy: [1]u8 = .{'H'};
+        var iov = [1]std.posix.iovec_const{.{ .base = &dummy, .len = 1 }};
+        var cmsg_buf: [CMSG_SPACE_FD]u8 align(@alignOf(Cmsghdr)) = @splat(0);
+        const hdr: *Cmsghdr = @ptrCast(@alignCast(&cmsg_buf));
+        hdr.* = .{
+            .cmsg_len = @intCast(CMSG_LEN_FD),
+            .cmsg_level = SOL_SOCKET,
+            .cmsg_type = SCM_RIGHTS,
+        };
+        @memcpy(cmsg_buf[CMSG_HDR_ALIGNED..][0..@sizeOf(i32)], std.mem.asBytes(&fd));
+        var msg = std.posix.msghdr_const{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = 1,
+            .control = &cmsg_buf,
+            .controllen = @intCast(CMSG_SPACE_FD),
+            .flags = 0,
+        };
+        while (true) {
+            const rc = sendmsg(fd_sock, &msg, 0);
+            if (rc > 0) return;
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            return error.FdSendFailed;
+        }
+    }
+
+    pub fn recvFd(fd_sock: i32) OolError!i32 {
+        if (fd_sock < 0) return error.FdChannelRequired;
+        var dummy: [1]u8 = .{0};
+        var iov = [1]std.posix.iovec{.{ .base = &dummy, .len = 1 }};
+        var cmsg_buf: [CMSG_SPACE_FD]u8 align(@alignOf(Cmsghdr)) = @splat(0);
+        var msg = std.posix.msghdr{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = 1,
+            .control = &cmsg_buf,
+            .controllen = @intCast(CMSG_SPACE_FD),
+            .flags = 0,
+        };
+        while (true) {
+            const rc = recvmsg(fd_sock, &msg, 0);
+            if (rc > 0) break;
+            if (rc < 0 and std.posix.errno(rc) == .INTR) continue;
+            return error.FdRecvFailed;
+        }
+        if (msg.controllen < CMSG_LEN_FD) return error.FdRecvMalformed;
+        const hdr: *const Cmsghdr = @ptrCast(@alignCast(&cmsg_buf));
+        if (hdr.cmsg_level != SOL_SOCKET or hdr.cmsg_type != SCM_RIGHTS or hdr.cmsg_len < CMSG_LEN_FD) {
+            return error.FdRecvMalformed;
+        }
+        var recv_fd: i32 = -1;
+        @memcpy(std.mem.asBytes(&recv_fd), cmsg_buf[CMSG_HDR_ALIGNED..][0..@sizeOf(i32)]);
+        if (recv_fd < 0) return error.FdRecvMalformed;
+        return recv_fd;
+    }
+
+    pub fn getShmSize(fd: i32) OolError!u64 {
+        const st = std.posix.fstat(fd) catch return error.MemfdStatFailed;
+        if (st.size < 0) return error.MemfdStatFailed;
+        return @intCast(st.size);
+    }
+
+    pub fn mmapReadOnly(fd: i32, len: usize) OolError![]align(std.heap.page_size_min) u8 {
+        return std.posix.mmap(
+            null,
+            len,
+            std.posix.PROT.READ,
+            .{ .TYPE = .PRIVATE },
+            fd,
+            0,
+        ) catch return error.MmapFailed;
+    }
+} else struct {};
+
 const linux_ool = if (builtin.os.tag == .linux) struct {
     const linux = std.os.linux;
 
@@ -567,8 +706,8 @@ pub fn send(
         };
     }
 
-    // Spillover path: anonymous sealed memfd + SCM_RIGHTS.
-    if (comptime builtin.os.tag != .linux) {
+    // Spillover path: anonymous sealed memfd (Linux) or unlinked shm_open (macOS) + SCM_RIGHTS.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) {
         return error.UnsupportedPlatform;
     }
     if (fd_sock < 0) {
@@ -589,13 +728,20 @@ pub fn send(
         return error.RingFull;
     }
 
-    const created = try linux_ool.createSealedMemfd(payload);
+    const created = if (comptime builtin.os.tag == .linux)
+        try linux_ool.createSealedMemfd(payload)
+    else
+        try darwin_ool.createShm(payload);
     // Always close the sender's local FD once queued into SCM_RIGHTS (or on error).
     defer _ = std.posix.system.close(created.fd);
 
     // Queue the FD on the ancillary socket BEFORE publishing the ring descriptor
     // so a polling receiver never races ahead of sendmsg.
-    try linux_ool.sendFd(fd_sock, created.fd);
+    if (comptime builtin.os.tag == .linux) {
+        try linux_ool.sendFd(fd_sock, created.fd);
+    } else {
+        try darwin_ool.sendFd(fd_sock, created.fd);
+    }
 
     const header = OolFrameHeader{
         .magic = FRAME_MAGIC,
@@ -697,7 +843,7 @@ pub fn recv(
     }
 
     if (header.flags == FRAME_FLAG_OOL_MEMFD) {
-        if (comptime builtin.os.tag != .linux) {
+        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) {
             return error.UnsupportedPlatform;
         }
         if (header.payload_len == 0) {
@@ -708,7 +854,11 @@ pub fn recv(
         }
 
         const payload_len: usize = @intCast(header.payload_len);
-        const fd = linux_ool.recvFd(fd_sock) catch |err| switch (err) {
+        const recv_res = if (comptime builtin.os.tag == .linux)
+            linux_ool.recvFd(fd_sock)
+        else
+            darwin_ool.recvFd(fd_sock);
+        const fd = recv_res catch |err| switch (err) {
             error.FdRecvMalformed => {
                 // recvmsg already popped the malformed datagram from fd_sock
                 // (and closed any attached FDs); advance read_index past the
@@ -718,6 +868,7 @@ pub fn recv(
             },
             error.FdChannelRequired => return error.FdChannelRequired,
             error.FdRecvFailed => return error.FdRecvFailed,
+            else => return error.FdRecvFailed,
         };
         // Once recvFd has popped the FD datagram from fd_sock, advance read_index
         // past the 16-byte OolFrameHeader before any subsequent validation error
@@ -725,19 +876,27 @@ pub fn recv(
         meta.read_index.store(read_idx +% @sizeOf(OolFrameHeader), .release);
         errdefer _ = std.posix.system.close(fd);
 
-        // Require F_SEAL_SHRINK | F_SEAL_WRITE before mmap to prevent SIGBUS DoS / TOCTOU.
-        const seals = linux_ool.getSeals(fd) orelse return error.MemfdUnsealed;
-        if ((seals & linux_ool.REQUIRED_RECV_SEALS) != linux_ool.REQUIRED_RECV_SEALS) {
-            return error.MemfdUnsealed;
+        if (comptime builtin.os.tag == .linux) {
+            // Require F_SEAL_SHRINK | F_SEAL_WRITE before mmap to prevent SIGBUS DoS / TOCTOU.
+            const seals = linux_ool.getSeals(fd) orelse return error.MemfdUnsealed;
+            if ((seals & linux_ool.REQUIRED_RECV_SEALS) != linux_ool.REQUIRED_RECV_SEALS) {
+                return error.MemfdUnsealed;
+            }
         }
 
-        // Verify the backing memfd size matches the descriptor exactly.
-        const actual_size = try linux_ool.getMemfdSize(fd);
+        // Verify the backing memfd/shm size matches the descriptor exactly.
+        const actual_size = if (comptime builtin.os.tag == .linux)
+            try linux_ool.getMemfdSize(fd)
+        else
+            try darwin_ool.getShmSize(fd);
         if (actual_size != header.payload_len) {
             return error.SizeMismatch;
         }
 
-        const mapped = try linux_ool.mmapReadOnly(fd, payload_len);
+        const mapped = if (comptime builtin.os.tag == .linux)
+            try linux_ool.mmapReadOnly(fd, payload_len)
+        else
+            try darwin_ool.mmapReadOnly(fd, payload_len);
         errdefer std.posix.munmap(mapped);
 
         return OolMessage{

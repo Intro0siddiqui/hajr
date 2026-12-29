@@ -13,7 +13,7 @@ pub fn build(b: *Build) void {
 
     // Link PKRU C implementation only on x86_64 (Intel MPK)
     // Create this before modules so we can link it to any module that needs it
-    const pkru_link: ?Build.Module.LinkObject = if (target.result.cpu.arch == .x86_64) blk: {
+    const pkru_link: ?Build.Module.LinkObject = if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) blk: {
         const c_source = b.allocator.create(Build.Module.CSourceFile) catch @panic("OOM");
         c_source.* = .{ .file = b.path("src/hw/arch/pkru.c") };
         break :blk Build.Module.LinkObject{ .c_source_file = c_source };

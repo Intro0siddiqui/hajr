@@ -45,9 +45,29 @@ pub fn apply(profile: Profile) !void {
 }
 
 pub fn applyCustom(profile_contents: []const u8) !void {
+    const tmp_base = std.posix.getenv("TMPDIR") orelse "/tmp";
+    const profile_env = std.posix.getenv("ZAWRA_PROFILE_DIR");
+    const cache_env = std.posix.getenv("ZAWRA_CACHE_DIR");
+
+    var profile_buf: [512:0]u8 = undefined;
+    var cache_buf: [512:0]u8 = undefined;
+
+    const profile_z: [*:0]const u8 = if (profile_env) |p|
+        p.ptr
+    else blk: {
+        const s = std.fmt.bufPrintZ(&profile_buf, "{s}/zawra-profile", .{tmp_base}) catch "/tmp";
+        break :blk s.ptr;
+    };
+    const cache_z: [*:0]const u8 = if (cache_env) |c|
+        c.ptr
+    else blk: {
+        const s = std.fmt.bufPrintZ(&cache_buf, "{s}/zawra-cache", .{tmp_base}) catch "/tmp";
+        break :blk s.ptr;
+    };
+
     const default_params = [_]?[*:0]const u8{
-        "profile_dir", "/tmp/zawra-profile",
-        "cache_dir",   "/tmp/zawra-cache",
+        "profile_dir", profile_z,
+        "cache_dir",   cache_z,
         null,
     };
     try applyCustomWithParameters(profile_contents, &default_params);
@@ -305,7 +325,6 @@ const network_process_profile =
     "\n" ++
     // -- Filesystem: write access to cache and profile --
     "(allow file-write*\n" ++
-    "  (subpath \"/tmp/zawra-profile\")\n" ++
     "  (subpath \"/tmp\")\n" ++
     "  (subpath \"/private/tmp\")\n" ++
     "  (subpath (param \"cache_dir\"))\n" ++
